@@ -21,6 +21,8 @@ final class CaptureSessionManager: ObservableObject {
     @Published var showDepthOverlay = false
     @Published var showMesh = false
     @Published var showPointCloud = false
+    @Published var showCoverage = false
+    @Published var showPanoramaGuide = false
     @Published var depthOverlayImage: UIImage?
     @Published var calibCheckImage: UIImage?
     @Published var showCalibCheck = false
@@ -35,6 +37,14 @@ final class CaptureSessionManager: ObservableObject {
     private let maskManager = MaskManager()
     private var dataRecorder: DataRecorder?
     private var trajectoryRecorder: TrajectoryRecorder?
+    private var coverageMap: CoverageMap?
+    private var lidarFrameRecorder: LiDARFrameRecorder?
+    private var panoramaGuide: PanoramaGuide?
+    
+    /// Expose coverage map for ARCameraView rendering.
+    var coverage: CoverageMap? { coverageMap }
+    /// Expose panorama guide for ARCameraView rendering.
+    var guide: PanoramaGuide? { panoramaGuide }
 
     /// Last downloaded Insta360 ERP — exposed for CalibrationView.
     @Published var lastInstaERP: UIImage?
@@ -280,8 +290,24 @@ final class CaptureSessionManager: ObservableObject {
         dataRecorder = DataRecorder(sessionDirectory: sessionDir)
         sessionDirectory = sessionDir
         trajectoryRecorder = TrajectoryRecorder()
+        
+        // Initialize coverage tracking
+        let coverage = CoverageMap()
+        coverageMap = coverage
+        lidarFrameRecorder = LiDARFrameRecorder(
+            sessionDirectory: sessionDir, coverage: coverage)
+        
+        // Initialize panorama guide
+        let guide = PanoramaGuide()
+        panoramaGuide = guide
+        guide.reset(coverage: coverage, trajectory: trajectoryRecorder)
+        
+        // Set coverage map on data recorder
+        dataRecorder?.coverageMap = coverage
 
         arkitCapture.trajectoryRecorder = trajectoryRecorder
+        arkitCapture.lidarFrameRecorder = lidarFrameRecorder
+        arkitCapture.coverageMap = coverageMap
         arkitCapture.start()
 
         let configuredCount = insta360Manager.cameraConfig.cameras.count
@@ -790,6 +816,13 @@ final class CaptureSessionManager: ObservableObject {
         connectedCamerasList = []
 
         teardownStage = "5-trajectory"
+        lidarFrameRecorder?.finish()
+        if let coverage = coverageMap {
+            appendToCaptureLog(coverage.summary())
+        }
+        if let lidar = lidarFrameRecorder {
+            appendToCaptureLog(lidar.summary())
+        }
         await dataRecorder?.saveTrajectory(
             trajectoryRecorder?.export()
         )
@@ -802,6 +835,13 @@ final class CaptureSessionManager: ObservableObject {
         connectionLog = []
         connectedCamerasList = []
         trajectoryRecorder = nil
+        coverageMap?.reset()
+        coverageMap = nil
+        lidarFrameRecorder = nil
+        panoramaGuide?.setActive(false)
+        panoramaGuide = nil
+        showCoverage = false
+        showPanoramaGuide = false
 
         let scans: [ScanExportData]
         let config = insta360Manager.cameraConfig
@@ -831,6 +871,36 @@ final class CaptureSessionManager: ObservableObject {
 
     func togglePointCloud() {
         showPointCloud.toggle()
+    }
+
+    func toggleCoverage() {
+        showCoverage.toggle()
+        if showCoverage {
+            // Coverage and guide are mutually exclusive
+            if showPanoramaGuide {
+                showPanoramaGuide = false
+                panoramaGuide?.setActive(false)
+            }
+            if let coverage = coverageMap {
+                logMessage(coverage.summary())
+            }
+        }
+    }
+
+    func togglePanoramaGuide() {
+        showPanoramaGuide.toggle()
+        if showPanoramaGuide {
+            showCoverage = false
+        }
+        panoramaGuide?.setActive(showPanoramaGuide && isSessionActive)
+    }
+
+    /// Get the current panorama guide hint for the overlay.
+    func panoramaHint() -> PanoramaHint? {
+        guard showPanoramaGuide, let guide = panoramaGuide else { return nil }
+        let snap = guide.snapshot()
+        let phone = arkitCapture.session?.currentFrame?.camera.transform
+        return PanoramaGuide.hint(for: snap, phone: phone)
     }
 
     func dismissCalibCheck() {

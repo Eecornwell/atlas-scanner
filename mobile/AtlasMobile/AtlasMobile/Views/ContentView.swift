@@ -13,7 +13,11 @@ struct ContentView: View {
                     ARCameraView(
                         session: session,
                         showMesh: sessionManager.showMesh,
-                        showPointCloud: sessionManager.showPointCloud
+                        showPointCloud: sessionManager.showPointCloud,
+                        coverage: sessionManager.coverage,
+                        showCoverage: sessionManager.showCoverage,
+                        guide: sessionManager.guide,
+                        showGuide: sessionManager.showPanoramaGuide
                     )
                     .ignoresSafeArea()
 

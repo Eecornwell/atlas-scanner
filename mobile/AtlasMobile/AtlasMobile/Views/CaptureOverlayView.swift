@@ -385,6 +385,16 @@ struct CaptureOverlayView: View {
                         ) {
                             sessionManager.toggleDepthOverlay()
                         }
+                        
+                        // Coverage visualization toggle
+                        VisToggle(icon: "square.dashed", active: sessionManager.showCoverage) {
+                            sessionManager.toggleCoverage()
+                        }
+                        
+                        // Panorama guide toggle
+                        VisToggle(icon: "globe", active: sessionManager.showPanoramaGuide) {
+                            sessionManager.togglePanoramaGuide()
+                        }
 
                         // Quick calibration check
                         if sessionManager.connectedCameraCount > 0 {

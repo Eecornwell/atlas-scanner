@@ -92,7 +92,7 @@ MIN_BASELINE_M = 0.10
 # Minimum fraction of unmasked pixels for a tile to be included in the COLMAP model.
 # Tiles below this threshold are entirely (or near-entirely) covered by the scanner
 # body mask and contribute no useful features.
-MIN_TILE_VISIBLE = 0.20  # 20% of tile pixels must be unmasked
+MIN_TILE_VISIBLE = 0.30  # 30% of tile pixels must be unmasked
 # Minimum fraction of unmasked pixels across the whole ERP for a panorama to be
 # included at all. An ERP below this is fully occluded (e.g. cap/floor shot).
 MIN_ERP_VISIBLE  = 0.10  # 10% of ERP pixels must be unmasked
@@ -516,28 +516,39 @@ def prepare_images(session_path, colmap_dir, T_camera_lidar):
         panoramas = [panoramas[i] for i in order]
         print(f"  Sorted {len(panoramas)} panoramas by spatial proximity (nearest-neighbour)")
 
-    _probe_img = cv2.imread(str(panoramas[0]['erp_src']), cv2.IMREAD_UNCHANGED)
-    _default_tile_size = _tile_size_for_erp(_probe_img.shape[1]) if _probe_img is not None else 1024
-    _default_f_px = _default_tile_size / (2 * np.tan(np.radians(FOV_DEG) / 2))
-    print(f"  ERP width: {_probe_img.shape[1] if _probe_img is not None else '?'}px "
-          f"-> tile_size: {_default_tile_size}px  f_px: {_default_f_px:.1f}")
-
-    # Canonical tile size per face: the smallest native tile size among all
-    # panoramas. This avoids upsampling lower-res cameras (X3) to match
-    # higher-res ones (X5), while keeping single_camera_per_folder valid
-    # (all tiles in a face folder must be the same dimensions).
-    # Downsampling X5 tiles to X3 size is lossless in information terms.
-    from collections import Counter
-    _all_erp_widths = []
+    # Per-camera tile sizes: each camera uses its own native tile size derived
+    # from its ERP width. This lets X5 tiles be 1754px while X3 tiles are 1169px.
+    # single_camera_per_folder remains valid because all tiles within one face
+    # folder come from the same camera model (same ERP width, same tile size).
+    # We still need a canonical size for the rig_config f_px — use the primary
+    # camera (cam_0 / largest ERP) as the reference.
+    _erp_width_by_cam: dict[int, int] = {}
     for p in panoramas:
+        scan_dir = p['scan_dir']
+        ci_path = scan_dir / '.cam_index'
+        cam_idx = 0
+        if ci_path.exists():
+            try:
+                cam_idx = int(ci_path.read_text().strip().split()[0])
+            except (ValueError, IndexError):
+                pass
         img_probe = cv2.imread(str(p['erp_src']), cv2.IMREAD_UNCHANGED)
-        if img_probe is not None:
-            _all_erp_widths.append(img_probe.shape[1])
-    _canonical_tile_size = _tile_size_for_erp(min(_all_erp_widths)) if _all_erp_widths else _default_tile_size
+        if img_probe is not None and cam_idx not in _erp_width_by_cam:
+            _erp_width_by_cam[cam_idx] = img_probe.shape[1]
+
+    _tile_size_by_cam: dict[int, int] = {
+        cam_idx: _tile_size_for_erp(w)
+        for cam_idx, w in _erp_width_by_cam.items()
+    }
+    # Canonical tile size = primary camera (cam_0) for rig_config
+    _canonical_tile_size = _tile_size_by_cam.get(0, _default_tile_size)
     _canonical_f_px = _canonical_tile_size / (2 * np.tan(np.radians(FOV_DEG) / 2))
-    if _canonical_tile_size != _default_tile_size:
-        print(f"  Mixed ERP widths detected: canonical tile_size={_canonical_tile_size}px "
-              f"f_px={_canonical_f_px:.1f} (using smallest to avoid upsampling)")
+
+    if len(_tile_size_by_cam) > 1:
+        print(f"  Per-camera tile sizes: " +
+              ", ".join(f"cam_{k}={v}px" for k, v in sorted(_tile_size_by_cam.items())))
+    else:
+        print(f"  Tile size: {_canonical_tile_size}px  f_px: {_canonical_f_px:.1f}")
 
     for pano_idx, pano in enumerate(panoramas, start=1):
         erp_img = cv2.imread(str(pano['erp_src']), cv2.IMREAD_UNCHANGED)
@@ -546,11 +557,19 @@ def prepare_images(session_path, colmap_dir, T_camera_lidar):
             erp_mask = erp_img[:, :, 3]
             erp_img = erp_img[:, :, :3]
 
-        # All tiles use the canonical size so single_camera_per_folder is valid.
-        # X5 tiles are downsampled to canonical (no information loss).
-        # X3 tiles are already at or below canonical (no upsampling).
-        tile_size = _canonical_tile_size
-        f_px = _canonical_f_px
+        # Use per-camera tile size based on this panorama's ERP width.
+        # Each face folder contains tiles from one camera only (alternating
+        # capture), so single_camera_per_folder remains valid.
+        scan_dir = pano['scan_dir']
+        ci_path = scan_dir / '.cam_index'
+        _cam_idx = 0
+        if ci_path.exists():
+            try:
+                _cam_idx = int(ci_path.read_text().strip().split()[0])
+            except (ValueError, IndexError):
+                pass
+        tile_size = _tile_size_by_cam.get(_cam_idx, _canonical_tile_size)
+        f_px = tile_size / (2 * np.tan(np.radians(FOV_DEG) / 2))
 
         # Apply a seam exclusion strip to the mask. The dual-fisheye stitch seam
         # runs vertically at the left/right ERP edges (u=0 and u=W, which wrap).
@@ -614,7 +633,10 @@ def prepare_images(session_path, colmap_dir, T_camera_lidar):
 
 def write_rig_config(colmap_dir, panoramas):
     """Write rig_config.json for rig_configurator CLI."""
-    # All tiles use the canonical size so f_px and c are uniform across faces.
+    # Use the primary camera (cam_0, largest ERP) f_px as the rig reference.
+    # In per-camera tile mode, each face folder has its own camera model with
+    # the correct f_px for that camera's tile size.
+    # The rig_config f_px is used only for the ref sensor entry.
     f_px = panoramas[0]['f_px']
     c = panoramas[0]['tile_size'] / 2.0
 
@@ -638,10 +660,22 @@ def write_rig_config(colmap_dir, panoramas):
     cameras = []
     # ref sensor must be first
     for face_idx in sorted(present_faces, key=lambda f: (f != ref_face, f)):
+        # Look up the actual f_px for this face from the DB camera params
+        cam_row = conn2.execute(
+            'SELECT params FROM cameras WHERE camera_id = ('
+            '  SELECT camera_id FROM images WHERE name LIKE ? LIMIT 1)',
+            (f'face_{face_idx:02d}/%',)
+        ).fetchone()
+        if cam_row:
+            import struct as _struct
+            face_f_px = _struct.unpack('d', cam_row[0][:8])[0]
+            face_c = _struct.unpack('d', cam_row[0][8:16])[0]
+        else:
+            face_f_px, face_c = f_px, c
         entry = {
             "image_prefix": f"face_{face_idx:02d}/",
             "camera_model_name": "SIMPLE_PINHOLE",
-            "camera_params": [f_px, c, c],
+            "camera_params": [face_f_px, face_c, face_c],
         }
         if face_idx == ref_face:
             entry["ref_sensor"] = True

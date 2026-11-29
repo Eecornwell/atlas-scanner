@@ -7,6 +7,9 @@ import simd
 /// Records capture data to disk following the atlas-mobile directory structure.
 final class DataRecorder {
     let sessionDirectory: URL
+    
+    /// Coverage map for tracking LiDAR coverage - set by CaptureSessionManager.
+    weak var coverageMap: CoverageMap?
 
     private let iphoneDir: URL
     private let encoder = JSONEncoder()
@@ -64,6 +67,9 @@ final class DataRecorder {
         if let poseJSON = try? encoder.encode(poseData) {
             try? poseJSON.write(to: scanDir.appendingPathComponent("pose.json"))
         }
+        
+        // Notify coverage map of the new scan
+        coverageMap?.addScan(directory: scanDir, frame: arkitFrame)
     }
 
     func updateInsta360Captures(
