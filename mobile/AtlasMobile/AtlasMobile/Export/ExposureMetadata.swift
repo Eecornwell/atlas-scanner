@@ -47,6 +47,10 @@ enum ExposureMetadata {
         return subset(exif)
     }
 
+    /// JPEG quality for every image the app writes: 1.0, the maximum.
+    /// Training images must be quality 100, as on the desktop.
+    static let jpegQuality: CGFloat = 1.0
+
     /// CGImageDestinationAddImage properties for a JPEG: the quality and,
     /// if there is any, the Exif dictionary.
     static func jpegProperties(

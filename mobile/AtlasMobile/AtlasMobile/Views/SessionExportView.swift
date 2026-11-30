@@ -323,6 +323,8 @@ struct SessionExportView: View {
             sessionDirectory: dir,
             "export started: \(modeStr), rig calibration "
                 + (calibrateRig ? "on" : "off"))
+        // The calibration measures against the Mount Position alone.
+        COLMAPExporter.resetRigCorrection()
         do {
             // Phase 1: rig calibration
             let (cal, check) = await Task.detached(
@@ -382,7 +384,8 @@ struct SessionExportView: View {
             arkitCheck = check
             if cal.status == .applied {
                 COLMAPExporter.setRigCorrection(
-                    cal.rigCorrectionForExport)
+                    cal.rigCorrectionForExport,
+                    shift: cal.rigShiftForExport)
             } else {
                 COLMAPExporter.resetRigCorrection()
             }
@@ -458,6 +461,7 @@ struct SessionExportView: View {
                 isComplete: true
             )
         } catch {
+            COLMAPExporter.resetRigCorrection()
             ExportTrace.finish(
                 "failed: \(error.localizedDescription)")
             postProcessor.progress = ExportProgress(

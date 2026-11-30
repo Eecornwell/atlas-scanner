@@ -41,6 +41,11 @@ struct InstaLensCalibration {
     let rear: Lens
     /// Rear lens frame from front lens frame (camera 1 from camera 0).
     let rearFromFront: simd_float3x3
+    /// Centre of the rear lens in the front lens frame, metres:
+    /// (0.6, 0.2, -31.5) mm on X5 IAHEA26019RESN, so the rear lens sees the
+    /// world from 3.2 cm behind the front one. Zero when the record's
+    /// translation is implausible (|b| outside 1-6 cm).
+    let rearCentreInFront: SIMD3<Float>
     /// Camera, serial and offset version, for logs.
     let summary: String
 
@@ -218,6 +223,8 @@ struct InstaLensCalibration {
         var cx: Double { v[3] }
         var cy: Double { v[4] }
         var ypr: (Double, Double, Double) { (v[5], v[6], v[7]) }
+        /// Lens origin in the rig frame, metres.
+        var t: SIMD3<Double> { SIMD3(v[8], v[9], v[10]) }
         var d: [Double] { Array(v[11..<11 + nd]) }
         var w: Double { v[11 + nd] }
         var h: Double { v[12 + nd] }
@@ -332,11 +339,27 @@ struct InstaLensCalibration {
         let rearFromFront = simd_float3x3(
             column(r10.columns.0), column(r10.columns.1),
             column(r10.columns.2))
+        // Lens origins are stated in the rig frame, rig from camera =
+        // base * vendor^-1 (rooster insv_calib.py), so the rear centre in
+        // the front frame is R0 * base^T * (t1 - t0).
+        let base = vendorRotation((0, 0, 90), index: 0, count: 2)
+        let b = rotations[0] * base.transpose
+            * (off.lenses[1].t - off.lenses[0].t)
+        let bLen = simd_length(b)
+        let baselineOK = bLen.isFinite && bLen >= 0.01 && bLen <= 0.06
+        let rearCentre = baselineOK ? column(b) : SIMD3<Float>(0, 0, 0)
+        let mm = b * 1000
+        let baseNote = baselineOK
+            ? String(format: ", rear lens centre (%.1f, %.1f, %.1f) mm",
+                     mm.x, mm.y, mm.z)
+            : String(format: ", rear lens centre not used"
+                     + " (|b| %.1f mm)", bLen * 1000)
         let calib = InstaLensCalibration(
             front: lenses[0], rear: lenses[1],
             rearFromFront: rearFromFront,
+            rearCentreInFront: rearCentre,
             summary: "\(text(2)) \(text(1)): factory lens calibration"
-                + " (offset v\(off.version))")
+                + " (offset v\(off.version))" + baseNote)
         return calib.isPlausible() ? calib : nil
     }
 

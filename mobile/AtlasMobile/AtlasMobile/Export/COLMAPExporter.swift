@@ -66,17 +66,23 @@ final class COLMAPExporter {
     ])
 
     /// Rig rotation correction from on-device RigCalibrator.
-    /// Set before export via `setRigCorrection(_:)`.
+    /// Set before export via `setRigCorrection(_:shift:)`.
     private static var rigCorrection = matrix_identity_float3x3
+    /// Move of the 360 camera's centre from RigCalibrator, in the rig
+    /// frame (portrait iPhone camera: x right, y down, z forward), metres.
+    private static var rigShift = SIMD3<Float>(0, 0, 0)
 
     static func setRigCorrection(
-        _ correction: simd_float3x3
+        _ correction: simd_float3x3,
+        shift: SIMD3<Float> = .zero
     ) {
         rigCorrection = correction
+        rigShift = shift
     }
 
     static func resetRigCorrection() {
         rigCorrection = matrix_identity_float3x3
+        rigShift = .zero
     }
 
     static let tileSize = 2048
@@ -93,6 +99,21 @@ final class COLMAPExporter {
     /// in a 9-minute walk were mostly 0.6-2 deg/s; bad ones 3.2-7.7.
     static let x5MaxMeanDps: Double = 3.0
     static let x5ShutterDelay: Double = 1.0
+    /// iPhone images whose expected motion blur (predictedBlurPx) is over
+    /// max(this, the session median) are left out. Session
+    /// 2026-11-17_14-36-17 (1/60 s, walking): median 3.5 px, 29 of 99
+    /// frames over 5 px.
+    static let iphoneMaxBlurPx: Float = 5.0
+
+    // LiDAR points3D: ARKit depth maps are 256 x 192; every lidarStep-th
+    // pixel, merged in cubes of lidarVoxelSize (453k points from the 99
+    // frames of 2026-11-17_14-36-17).
+    static let lidarW = 256
+    static let lidarH = 192
+    static let lidarStep = 2
+    static let lidarVoxelSize: Float = 0.015
+    static let lidarMinDepth: Float = 0.1
+    static let lidarMaxDepth: Float = 5.0
 
     /// Seed extrinsic → ERP-from-ARKit 4x4 for composing with T_wc.inverse.
     static func erpFromARKit(_ ext: RigidTransform) -> simd_float4x4 {
@@ -103,12 +124,41 @@ final class COLMAPExporter {
             SIMD3(T.columns.2.x, T.columns.2.y, T.columns.2.z)
         )
         let Rc = R * rigCorrection * cameraFromARKit
+        // The correction turns the 360 camera about its own centre and
+        // then moves that centre by rigShift, as RigCalibrator measured
+        // both against the seed. In the rig frame the centre is
+        // c = -P R^T t + shift, and t = -R_pano_rig c with
+        // R_pano_rig = R rigCorrection P^T = Rc A P^T. Keeping t made the
+        // rotation also swing the centre about the iPhone, by the mount
+        // distance times the correction angle.
+        let t = SIMD3<Float>(T.columns.3.x, T.columns.3.y, T.columns.3.z)
+        let turn: simd_float3x3 = R * rigCorrection * R.transpose
+        let landscapeFromRig = portraitRotation.transpose
+        let rigToCamera: simd_float3x3 = arkitToColmap * landscapeFromRig
+        let panoFromRig: simd_float3x3 = Rc * rigToCamera
+        let tc: SIMD3<Float> = turn * t - panoFromRig * rigShift
         var M = simd_float4x4(1)
         M.columns.0 = SIMD4(Rc.columns.0, 0)
         M.columns.1 = SIMD4(Rc.columns.1, 0)
         M.columns.2 = SIMD4(Rc.columns.2, 0)
-        M.columns.3 = T.columns.3
+        M.columns.3 = SIMD4(tc, 1)
         return M
+    }
+
+    /// Centre of the rear lens in the panorama frame the tiles' cam_from_pano
+    /// is stated in, metres: the factory value (InstaLensCalibration), turned
+    /// by the model's roll. Zero without a factory calibration, so rear
+    /// images keep the front lens's centre as before.
+    static func rearLensCentreInPano(
+        _ calib: InstaLensCalibration?, model: String
+    ) -> SIMD3<Float> {
+        guard let b = calib?.rearCentreInFront else { return .zero }
+        // The stitcher samples the lenses at Roll p for a panorama ray p,
+        // so pano = Roll^T lens.
+        let r = DualFisheyeStitcher.rollCorrection(forModel: model)
+            * .pi / 180
+        let c = cos(r), s = sin(r)
+        return SIMD3(c * b.x + s * b.y, -s * b.x + c * b.y, b.z)
     }
 
     private let sessionDirectory: URL
@@ -176,18 +226,9 @@ final class COLMAPExporter {
             guard urls.count != scan.insta360ImageURLs.count
             else { return scan }
             leftOut += scan.insta360ImageURLs.count - urls.count
-            return ScanExportData(
-                scanName: scan.scanName,
-                arkitPose: scan.arkitPose,
-                intrinsics: scan.intrinsics,
-                imageWidth: scan.imageWidth,
-                imageHeight: scan.imageHeight,
-                depthBinURL: scan.depthBinURL,
-                smoothedDepthBinURL: scan.smoothedDepthBinURL,
-                iphoneImageURL: scan.iphoneImageURL,
-                insta360ImageURLs: urls,
-                insta360CommandTimestamp:
-                    scan.insta360CommandTimestamp)
+            var reduced = scan
+            reduced.insta360ImageURLs = urls
+            return reduced
         }
         var note = "360 camera: \(entry.id) (\(entry.model))"
         if let keepId {
@@ -226,6 +267,14 @@ final class COLMAPExporter {
             rcQ.real, rcQ.imag.x,
             rcQ.imag.y, rcQ.imag.z
         ))
+        let shiftCm = Self.rigShift * 100
+        let rigLine = String(
+            format: "360 rig correction in the export: turn %.2f°,"
+                + " centre move (%.1f, %.1f, %.1f) cm (iPhone camera"
+                + " x right, y down, z forward)",
+            rcDeg, shiftCm.x, shiftCm.y, shiftCm.z)
+        print("[Export] \(rigLine)")
+        ExportTrace.note(rigLine)
         try FileManager.default.createDirectory(
             at: sparseDir, withIntermediateDirectories: true)
 
@@ -238,12 +287,48 @@ final class COLMAPExporter {
 
         let iphoneCameraId: UInt32 = 1
         let faceCount = InstaTileLayout.count
+        let fm = FileManager.default
+
+        let trajectory = loadTrajectory()
+        if let traj = trajectory {
+            print(
+                "[Export] trajectory loaded:"
+                + " \(traj.count) poses"
+            )
+        } else {
+            print("[Export] no trajectory — using"
+                + " scan poses for X5")
+        }
+
+        // Landscape values from pose.json (sensor native frame).
+        // imageResolution may differ from capturedImage buffer;
+        // read the saved JPEG to get actual pixel dimensions.
+        var imgW_l = first.imageWidth
+        var imgH_l = first.imageHeight
+        if let url = first.iphoneImageURL,
+           let jpegSize = Self.imageDimensions(url) {
+            // JPEG is portrait (rotated .right from landscape buffer)
+            let actualW_l = jpegSize.height
+            let actualH_l = jpegSize.width
+            if actualW_l != first.imageWidth
+                || actualH_l != first.imageHeight {
+                print(
+                    "[Export] imageRes=\(first.imageWidth)"
+                    + "×\(first.imageHeight)"
+                    + " actual=\(actualW_l)×\(actualH_l)"
+                    + " — scaling intrinsics"
+                )
+                imgW_l = actualW_l
+                imgH_l = actualH_l
+            }
+        }
 
         onStage?("checking sharpness (\(Self.memorySummary()))")
 
         // Score every image first, so the X5 limit can follow the
         // session's median.
         var iphoneScores: [Float?] = []
+        var iphoneBlurPx: [Float?] = []
         var x5Scores: [[String: Float]] = []
         var x5Rates: [[String: Double]] = []
         for scan in scans {
@@ -251,6 +336,9 @@ final class COLMAPExporter {
                 iphoneScores.append(scan.iphoneImageURL.flatMap {
                     Self.blurScore(imageURL: $0)
                 })
+                iphoneBlurPx.append(Self.predictedBlurPx(
+                    scan: scan, trajectory: trajectory,
+                    imgW: imgW_l))
                 var shots: [String: Float] = [:]
                 for (camId, url) in scan.insta360ImageURLs {
                     shots[camId] = Self.blurScore(imageURL: url)
@@ -275,20 +363,45 @@ final class COLMAPExporter {
                 + " (median %.0f over %ld shots)",
             x5Limit, x5Median, allX5.count))
 
-        // A blurry iPhone frame drops the whole scan: the iPhone is
-        // the rig reference. A low-scoring X5 shot drops only that
+        // Expected motion blur (predictedBlurPx). The limit is at least
+        // the session median, so at most about half the images go.
+        let blurs = iphoneBlurPx.compactMap { $0 }.sorted()
+        let blurMedian = blurs.isEmpty ? 0 : blurs[blurs.count / 2]
+        let blurLimit = max(Self.iphoneMaxBlurPx, blurMedian)
+        let blurLine = blurs.isEmpty
+            ? "iPhone motion blur: no estimate (needs frame times,"
+                + " the trajectory and EXIF exposure times)"
+            : String(
+                format: "iPhone motion blur: median %.1f px, 90th"
+                    + " percentile %.1f px over %ld frames; limit %.1f px",
+                blurMedian, blurs[blurs.count * 9 / 10], blurs.count,
+                blurLimit)
+        print("[Export] \(blurLine)")
+        ExportTrace.note(blurLine)
+
+        // A blurred iPhone image (low sharpness score or motion blur)
+        // is left out with its depth map; the scan's 360 shots and
+        // LiDAR points stay. Before, a low score dropped the whole scan
+        // with its 360 shot. A low-scoring X5 shot drops only that
         // shot and keeps the scan's iPhone frame.
         var filteredScans: [ScanExportData] = []
-        var skippedNames: [String] = []
         var droppedX5: [String] = []
         for (i, scan) in scans.enumerated() {
-            if let score = iphoneScores[i],
-               score < Self.blurThreshold
+            var kept = scan
+            if let url = scan.iphoneImageURL,
+               fm.fileExists(atPath: url.path)
             {
-                let tag = String(format: "%.1f", score)
-                skippedNames.append(
-                    "\(scan.scanName) iphone(\(tag))")
-                continue
+                if let score = iphoneScores[i],
+                   score < Self.blurThreshold
+                {
+                    kept.iphoneDropReason = String(
+                        format: "sharpness %.0f", score)
+                } else if let px = iphoneBlurPx[i], px > blurLimit {
+                    kept.iphoneDropReason = String(
+                        format: "motion blur %.1f px", px)
+                }
+            } else {
+                kept.iphoneDropReason = "no image"
             }
             var keptX5 = scan.insta360ImageURLs
             for (camId, score) in x5Scores[i]
@@ -305,23 +418,8 @@ final class COLMAPExporter {
                 droppedX5.append(
                     "\(scan.scanName) x5-\(camId)(\(tag))")
             }
-            if keptX5.count == scan.insta360ImageURLs.count {
-                filteredScans.append(scan)
-            } else {
-                filteredScans.append(ScanExportData(
-                    scanName: scan.scanName,
-                    arkitPose: scan.arkitPose,
-                    intrinsics: scan.intrinsics,
-                    imageWidth: scan.imageWidth,
-                    imageHeight: scan.imageHeight,
-                    depthBinURL: scan.depthBinURL,
-                    smoothedDepthBinURL:
-                        scan.smoothedDepthBinURL,
-                    iphoneImageURL: scan.iphoneImageURL,
-                    insta360ImageURLs: keptX5,
-                    insta360CommandTimestamp:
-                        scan.insta360CommandTimestamp))
-            }
+            kept.insta360ImageURLs = keptX5
+            filteredScans.append(kept)
         }
         if !droppedX5.isEmpty {
             print(
@@ -329,61 +427,106 @@ final class COLMAPExporter {
                 + " kept their iPhone frames: "
                 + droppedX5.joined(separator: ", "))
         }
-        if filteredScans.isEmpty {
-            print(
-                "[Export] all scans below blur"
-                + " threshold — keeping all"
-            )
-            filteredScans = scans
-        } else if !skippedNames.isEmpty {
-            let names = skippedNames.joined(
-                separator: ", "
-            )
-            print(
-                "[Export] skipped "
-                + "\(skippedNames.count)"
-                + " blurry: \(names)"
-            )
+        if !filteredScans.contains(where: \.exportsIphoneImage) {
+            // Blurred images rather than none.
+            print("[Export] all iPhone images below the blur"
+                + " limits — keeping them")
+            for j in filteredScans.indices
+            where filteredScans[j].iphoneDropReason != "no image" {
+                filteredScans[j].iphoneDropReason = nil
+            }
+        }
+        let droppedIphone = filteredScans.compactMap { s in
+            s.iphoneDropReason.map { "\(s.scanName) (\($0))" }
+        }
+        if !droppedIphone.isEmpty {
+            let line = "left out \(droppedIphone.count) of"
+                + " \(filteredScans.count) iPhone images (their 360"
+                + " shots and LiDAR points stay): "
+                + droppedIphone.joined(separator: ", ")
+            print("[Export] \(line)")
+            ExportTrace.note(line)
         }
 
         let hasInsta360 = filteredScans.contains { !$0.insta360ImageURLs.isEmpty }
 
-        // Landscape values from pose.json (sensor native frame).
-        // imageResolution may differ from capturedImage buffer;
-        // read the saved JPEG to get actual pixel dimensions.
-        var imgW_l = first.imageWidth
-        var imgH_l = first.imageHeight
-        if let url = first.iphoneImageURL,
-           let jpegSize = Self.imageDimensions(url) {
-            // JPEG is portrait (rotated .right from landscape buffer)
-            let actualW_l = jpegSize.height
-            let actualH_l = jpegSize.width
-            if actualW_l != first.imageWidth
-                || actualH_l != first.imageHeight {
-                print(
-                    "[Export] imageRes=\(first.imageWidth)"
-                    + "×\(first.imageHeight)"
-                    + " actual=\(actualW_l)×\(actualH_l)"
-                    + " — scaling intrinsics"
-                )
-                imgW_l = actualW_l
-                imgH_l = actualH_l
-            }
-        }
-        let scaleX = Float(imgW_l) / Float(first.imageWidth)
-        let scaleY = Float(imgH_l) / Float(first.imageHeight)
-        let fx_l = first.intrinsics[0][0] * scaleX
-        let fy_l = first.intrinsics[1][1] * scaleY
-        let cx_l = first.intrinsics[0][2] * scaleX
-        let cy_l = first.intrinsics[1][2] * scaleY
-
-        // Portrait values for cameras.bin — saved JPEG is rotated 90° CW.
+        // Portrait size for cameras.bin — saved JPEG is rotated 90° CW.
         let imgW_p = imgH_l
         let imgH_p = imgW_l
-        let fx_p = fy_l
-        let fy_p = fx_l
-        let cx_p = Float(imgH_l - 1) - cy_l
-        let cy_p = cx_l
+
+        // One camera for all iPhone images (IphoneCommonCamera). ARKit's
+        // focal length follows the autofocus, and giving every image the
+        // first frame's put edge pixels up to 13 px off, so each image
+        // and depth map is resampled from its frame's intrinsics.
+        var frameK: [String: IphoneCommonCamera.Intrinsics] = [:]
+        for scan in filteredScans where scan.exportsIphoneImage {
+            frameK[scan.scanName] = IphoneCommonCamera.portrait(
+                scan, landscapeW: imgW_l, landscapeH: imgH_l)
+        }
+        let common = IphoneCommonCamera.make(
+            Array(frameK.values), width: imgW_p, height: imgH_p)
+        let iphoneK: IphoneCommonCamera.Intrinsics
+        var iphoneMaps: [String: IphoneCommonCamera.Map] = [:]
+        if let common {
+            iphoneK = common.k
+            iphoneMaps = frameK.mapValues { common.map(for: $0) }
+            let fs = frameK.values.map(\.fx)
+            let scales = iphoneMaps.values.map(\.ax)
+            let line = String(
+                format: "iPhone camera: f %.1f px, c (%.1f, %.1f) for"
+                    + " %ld images; frame focal lengths %.1f-%.1f px,"
+                    + " resampled at scale %.4f-%.4f",
+                iphoneK.fx, iphoneK.cx, iphoneK.cy, frameK.count,
+                fs.min() ?? 0, fs.max() ?? 0,
+                scales.min() ?? 1, scales.max() ?? 1)
+            print("[Export] \(line)")
+            ExportTrace.note(line)
+        } else {
+            // No usable intrinsics: the first frame's matrix as stored,
+            // images copied unchanged (the old behaviour).
+            let m = first.intrinsics
+            let sx = Float(imgW_l) / Float(max(1, first.imageWidth))
+            let sy = Float(imgH_l) / Float(max(1, first.imageHeight))
+            let ok = m.count >= 2 && m[0].count >= 3 && m[1].count >= 3
+            iphoneK = IphoneCommonCamera.Intrinsics(
+                fx: ok ? m[1][1] * sy : Float(imgW_p),
+                fy: ok ? m[0][0] * sx : Float(imgW_p),
+                cx: ok ? Float(imgH_l - 1) - m[1][2] * sy
+                    : Float(imgW_p - 1) / 2,
+                cy: ok ? m[0][2] * sx : Float(imgH_p - 1) / 2)
+            let line = "iPhone camera: no usable frame intrinsics,"
+                + " images copied unchanged"
+            print("[Export] \(line)")
+            ExportTrace.note(line)
+        }
+        let fx_p = iphoneK.fx
+        let fy_p = iphoneK.fy
+        let cx_p = iphoneK.cx
+        let cy_p = iphoneK.cy
+
+        // Rear-lens images see the world from the rear lens's centre,
+        // 3.2 cm behind the front lens on the X5 (factory calibration,
+        // the same in every photo of a camera).
+        let x5Model = cameraConfig.cameras.first?.model ?? ""
+        let firstX5 = filteredScans.lazy.compactMap {
+            $0.insta360ImageURLs.values.first
+        }.first
+        let rearCentre = Self.rearLensCentreInPano(
+            firstX5.flatMap { InstaLensCalibration.load(url: $0) },
+            model: x5Model)
+        if let firstX5 {
+            let mm = rearCentre * 1000
+            let line = rearCentre == .zero
+                ? "360 rear lens centre: unknown (no factory calibration"
+                    + " in \(firstX5.lastPathComponent)), rear images at"
+                    + " the front lens centre"
+                : String(
+                    format: "360 rear lens centre: (%.1f, %.1f, %.1f) mm"
+                        + " from the front lens (panorama frame)",
+                    mm.x, mm.y, mm.z)
+            print("[Export] \(line)")
+            ExportTrace.note(line)
+        }
 
         let useFisheye = cameraExportMode == .nativeFisheye && hasInsta360
 
@@ -430,17 +573,6 @@ final class COLMAPExporter {
             )
         }
 
-        let trajectory = loadTrajectory()
-        if let traj = trajectory {
-            print(
-                "[Export] trajectory loaded:"
-                + " \(traj.count) poses"
-            )
-        } else {
-            print("[Export] no trajectory — using"
-                + " scan poses for X5")
-        }
-
         onStage?("writing sparse model (\(Self.memorySummary()))")
         do {
             let (imageEntries, allPoints) =
@@ -452,8 +584,7 @@ final class COLMAPExporter {
                     fisheyeCameraIds: fisheyeCameraIds,
                     trajectory: trajectory,
                     imgW: imgW_l, imgH: imgH_l,
-                    fx: fx_l, fy: fy_l,
-                    cx: cx_l, cy: cy_l
+                    rearCentre: rearCentre
                 )
 
             try writeImagesBin(entries: imageEntries)
@@ -464,7 +595,8 @@ final class COLMAPExporter {
                     cameraConfig: cameraConfig,
                     tileCameraIds: tileCameraIds,
                     fisheyeCameraIds: fisheyeCameraIds,
-                    iphoneCameraId: iphoneCameraId
+                    iphoneCameraId: iphoneCameraId,
+                    rearCentre: rearCentre
                 )
                 try writeFramesBin(
                     scans: filteredScans,
@@ -483,6 +615,7 @@ final class COLMAPExporter {
             useFisheye: useFisheye,
             iphoneW: imgW_p,
             iphoneH: imgH_p,
+            iphoneMaps: iphoneMaps,
             onStage: onStage
         )
     }
@@ -551,11 +684,13 @@ final class COLMAPExporter {
         fisheyeCameraIds: [(front: UInt32, back: UInt32)],
         trajectory: [(timestamp: Double, pose: simd_float4x4)]?,
         imgW: Int, imgH: Int,
-        fx: Float, fy: Float, cx: Float, cy: Float
+        rearCentre: SIMD3<Float>
     ) -> (entries: [ImageEntry], points: [ColoredPoint]) {
         var entries: [ImageEntry] = []
-        var allPoints: [ColoredPoint] = []
         var imageId: UInt32 = 1
+        var grid = LidarVoxelGrid(size: Self.lidarVoxelSize)
+        var tested = 0
+        var framesWithPoints = 0
 
         let faceRotations = Self.computeFaceRotations()
 
@@ -572,15 +707,17 @@ final class COLMAPExporter {
             let R_w2c_portrait = Self.portraitRotation * R_w2c_landscape
             let t_w2c_portrait = Self.portraitRotation * t_w2c_landscape
 
-            entries.append(ImageEntry(
-                imageId: imageId,
-                quatWXYZ: Self.rotationToQuatWXYZ(R_w2c_portrait),
-                tvec: t_w2c_portrait,
-                cameraId: iphoneCameraId,
-                name: "face_iphone/\(scan.scanName).jpg",
-                observations: []
-            ))
-            imageId += 1
+            if scan.exportsIphoneImage {
+                entries.append(ImageEntry(
+                    imageId: imageId,
+                    quatWXYZ: Self.rotationToQuatWXYZ(R_w2c_portrait),
+                    tvec: t_w2c_portrait,
+                    cameraId: iphoneCameraId,
+                    name: "face_iphone/\(scan.scanName).jpg",
+                    observations: []
+                ))
+                imageId += 1
+            }
 
             // Insta360 entries — only for scans that have ERP images
             if !scan.insta360ImageURLs.isEmpty {
@@ -612,6 +749,9 @@ final class COLMAPExporter {
                     let C_insta = -R_insta_w2c.transpose * t_insta
                     let C_insta_col = Self.arkitToColmap * C_insta
                     let R_insta_col = R_insta_w2c * Self.arkitToColmap
+                    // Rear-lens images are seen from the rear lens.
+                    let C_rear_col = C_insta_col
+                        + R_insta_col.transpose * rearCentre
 
                     if !fisheyeCameraIds.isEmpty {
                         // Fisheye mode — 2 images per camera (front + back lens)
@@ -630,7 +770,7 @@ final class COLMAPExporter {
                         imageId += 1
 
                         let R_back = Self.R_y_pi * R_insta_col
-                        let t_back = -(R_back * C_insta_col)
+                        let t_back = -(R_back * C_rear_col)
                         entries.append(ImageEntry(
                             imageId: imageId,
                             quatWXYZ: Self.rotationToQuatWXYZ(R_back),
@@ -645,7 +785,9 @@ final class COLMAPExporter {
                         for (faceIdx, camFromPano) in faceRotations.enumerated() {
                             guard let camId = tileCameraIds[faceIdx] else { continue }
                             let R_tile = camFromPano * R_insta_col
-                            let t_tile = -(R_tile * C_insta_col)
+                            let C_tile = InstaTileLayout.views[faceIdx]
+                                .rearLens ? C_rear_col : C_insta_col
+                            let t_tile = -(R_tile * C_tile)
                             entries.append(ImageEntry(
                                 imageId: imageId,
                                 quatWXYZ: Self.rotationToQuatWXYZ(R_tile),
@@ -661,104 +803,113 @@ final class COLMAPExporter {
             }
 
             autoreleasepool {
-                if let depthPts = unprojectDepth(
-                    scan: scan, T_wc: T_wc,
-                    imgW: imgW, imgH: imgH,
-                    fx: fx, fy: fy, cx: cx, cy: cy
-                ) {
-                    allPoints.append(contentsOf: depthPts)
-                }
+                let before = grid.samples
+                tested += unprojectDepth(
+                    scan: scan, imgW: imgW, imgH: imgH, into: &grid)
+                if grid.samples > before { framesWithPoints += 1 }
             }
         }
 
-        return (entries, allPoints)
+        let points = grid.points()
+        let line = String(
+            format: "points3D: %ld LiDAR points (%.1f cm cubes) from"
+                + " %ld of %ld depth pixels in %ld frames (every %ld,"
+                + " high confidence, %.1f-%.0f m, no depth edges)",
+            points.count, Self.lidarVoxelSize * 100, grid.samples,
+            tested, framesWithPoints, Self.lidarStep,
+            Self.lidarMinDepth, Self.lidarMaxDepth)
+        print("[Export] \(line)")
+        ExportTrace.note(line)
+        return (entries, points)
     }
 
     // MARK: - LiDAR unprojection
 
+    /// Adds a scan's LiDAR points to `grid` and returns the number of
+    /// depth pixels tested. Every lidarStep-th pixel is used if its
+    /// confidence is high, its depth is within lidarMinDepth-MaxDepth and
+    /// its 3x3 neighbourhood spans at most 5 % of its depth (larger spans
+    /// are flying pixels between a near and a far surface). Each point is
+    /// unprojected through its pixel's centre with the frame's own
+    /// intrinsics and coloured from the frame's image.
+    ///
+    /// The old points used the first frame's intrinsics for all frames,
+    /// pixel corners, every confidence (27 % of the points were low or
+    /// medium) and a colour lookup with the axes swapped (mean error
+    /// 56/255 in 2026-11-17_14-36-17; 13/255 now).
     private func unprojectDepth(
-        scan: ScanExportData,
-        T_wc: simd_float4x4,
-        imgW: Int, imgH: Int,
-        fx: Float, fy: Float, cx: Float, cy: Float
-    ) -> [ColoredPoint]? {
-        guard let depthURL = scan.depthBinURL else {
-            return nil
-        }
-        guard let rawData = try? Data(
-            contentsOf: depthURL
-        ) else { return nil }
-
-        let lidarW = 256, lidarH = 192
-        let count = lidarW * lidarH
-        guard rawData.count >= count * 4 else {
-            return nil
-        }
-
-        let depths = rawData.withUnsafeBytes {
-            ptr -> [Float] in
-            Array(
-                ptr.bindMemory(to: Float.self)
-                    .prefix(count)
-            )
-        }
+        scan: ScanExportData, imgW: Int, imgH: Int,
+        into grid: inout LidarVoxelGrid
+    ) -> Int {
+        let w = Self.lidarW, h = Self.lidarH
+        guard let depthURL = scan.depthBinURL,
+              let depths = Self.readFloats(depthURL, count: w * h),
+              let confURL = scan.confidenceBinURL,
+              let conf = Self.readBytes(confURL, count: w * h),
+              let k = IphoneCommonCamera.portrait(
+                  scan, landscapeW: imgW, landscapeH: imgH)
+        else { return 0 }
+        // Landscape intrinsics in JPEG pixels (portrait() turned them).
+        let fx = k.fy, fy = k.fx
+        let cx = k.cy, cy = Float(imgH - 1) - k.cx
+        let sx = Float(imgW) / Float(w), sy = Float(imgH) / Float(h)
+        let T_wc = scan.arkitPose
 
         let pixels = Self.loadImageRGBA(
-            url: scan.iphoneImageURL,
-            maxWidth: 640
-        )
-
-        let scaleX = Float(lidarW) / Float(imgW)
-        let scaleY = Float(lidarH) / Float(imgH)
-        let fx_l = fx * scaleX, fy_l = fy * scaleY
-        let cx_l = cx * scaleX, cy_l = cy * scaleY
-
-        let step = 4
-        var pts: [ColoredPoint] = []
-        pts.reserveCapacity(
-            (lidarH / step) * (lidarW / step)
-        )
-
-        for row in Swift.stride(
-            from: 0, to: lidarH, by: step
-        ) {
-            for col in Swift.stride(
-                from: 0, to: lidarW, by: step
-            ) {
-                let z = depths[row * lidarW + col]
-                guard z > 0.1 && z < 5.0 else {
-                    continue
+            url: scan.iphoneImageURL, maxWidth: 640)
+        var tested = 0
+        for row in Swift.stride(from: 0, to: h, by: Self.lidarStep) {
+            for col in Swift.stride(from: 0, to: w, by: Self.lidarStep) {
+                tested += 1
+                let i = row * w + col
+                let z = depths[i]
+                guard conf[i] == 2, z > Self.lidarMinDepth,
+                      z < Self.lidarMaxDepth
+                else { continue }
+                var lo = z, hi = z
+                for r in max(0, row - 1)...min(h - 1, row + 1) {
+                    for c in max(0, col - 1)...min(w - 1, col + 1) {
+                        let d = depths[r * w + c]
+                        lo = min(lo, d)
+                        hi = max(hi, d)
+                    }
                 }
-                let x_cam =
-                    (Float(col) - cx_l) / fx_l * z
-                let y_cam =
-                    (Float(row) - cy_l) / fy_l * z
+                guard hi - lo <= 0.05 * z else { continue }
+                // Landscape JPEG pixel of the depth pixel's centre.
+                let u = (Float(col) + 0.5) * sx - 0.5
+                let v = (Float(row) + 0.5) * sy - 0.5
                 let p_cam = SIMD4<Float>(
-                    x_cam, -y_cam, -z, 1
-                )
+                    (u - cx) / fx * z, -(v - cy) / fy * z, -z, 1)
                 let p_arkit = T_wc * p_cam
-                let p_col = Self.arkitToColmap
-                    * SIMD3(
-                        p_arkit.x,
-                        p_arkit.y,
-                        p_arkit.z
-                    )
-
-                let sampleW = pixels?.w ?? imgW
-                let sampleH = pixels?.h ?? imgH
+                let p_col = Self.arkitToColmap * SIMD3(
+                    p_arkit.x, p_arkit.y, p_arkit.z)
                 let rgb = Self.sampleColor(
-                    pixels: pixels,
-                    lidarCol: col, lidarRow: row,
-                    imgW: sampleW, imgH: sampleH,
-                    lidarW: lidarW, lidarH: lidarH
-                )
-                pts.append(ColoredPoint(
-                    position: p_col,
-                    r: rgb.0, g: rgb.1, b: rgb.2
-                ))
+                    pixels: pixels, u: u, v: v,
+                    landscapeW: imgW, landscapeH: imgH)
+                grid.add(p_col, rgb.0, rgb.1, rgb.2)
             }
         }
-        return pts
+        return tested
+    }
+
+    /// The whole file as Float32 values, or nil unless it holds `count`.
+    private static func readFloats(_ url: URL, count: Int) -> [Float]? {
+        guard let data = try? Data(contentsOf: url),
+              data.count >= count * 4
+        else { return nil }
+        var out = [Float](repeating: 0, count: count)
+        _ = out.withUnsafeMutableBytes {
+            data.copyBytes(to: $0, count: count * 4)
+        }
+        return out
+    }
+
+    /// The first `count` bytes of a file, or nil if it's shorter.
+    private static func readBytes(_ url: URL, count: Int) -> [UInt8]? {
+        guard let data = try? Data(contentsOf: url),
+              data.count >= count
+        else { return nil }
+        return [UInt8](data.prefix(count))
     }
 
     private static func loadImageRGBA(
@@ -842,25 +993,28 @@ final class COLMAPExporter {
         }
     }
 
+    /// Colour at landscape JPEG pixel (u, v), from `pixels`, the saved
+    /// portrait JPEG decoded at any size (nearest pixel). The JPEG is the
+    /// landscape buffer turned 90° CW: portrait x = (H_L - 1) - v,
+    /// y = u. Grey without an image.
     private static func sampleColor(
         pixels: (data: [UInt8], w: Int, h: Int)?,
-        lidarCol: Int, lidarRow: Int,
-        imgW: Int, imgH: Int,
-        lidarW: Int, lidarH: Int
+        u: Float, v: Float,
+        landscapeW: Int, landscapeH: Int
     ) -> (UInt8, UInt8, UInt8) {
-        guard let px = pixels else {
+        guard let px = pixels, landscapeW > 0, landscapeH > 0 else {
             return (128, 128, 128)
         }
-        let lx = Float(lidarCol) * Float(imgW)
-            / Float(lidarW)
-        let ly = Float(lidarRow) * Float(imgH)
-            / Float(lidarH)
-        let portX = Int(Float(imgH - 1) - ly)
-        let portY = Int(lx)
-        guard portX >= 0, portX < px.w,
-              portY >= 0, portY < px.h
-        else { return (128, 128, 128) }
-        let idx = (portY * px.w + portX) * 4
+        let xp = Float(landscapeH - 1) - v
+        let yp = u
+        let xt = ((xp + 0.5) * Float(px.w) / Float(landscapeH) - 0.5)
+            .rounded()
+        let yt = ((yp + 0.5) * Float(px.h) / Float(landscapeW) - 0.5)
+            .rounded()
+        guard xt.isFinite, yt.isFinite else { return (128, 128, 128) }
+        let x = min(max(Int(xt), 0), px.w - 1)
+        let y = min(max(Int(yt), 0), px.h - 1)
+        let idx = (y * px.w + x) * 4
         return (px.data[idx], px.data[idx + 1],
                 px.data[idx + 2])
     }
@@ -941,7 +1095,8 @@ final class COLMAPExporter {
         cameraConfig: MultiCameraConfig,
         tileCameraIds: [Int: UInt32],
         fisheyeCameraIds: [(front: UInt32, back: UInt32)],
-        iphoneCameraId: UInt32
+        iphoneCameraId: UInt32,
+        rearCentre: SIMD3<Float>
     ) throws {
         guard !cameraConfig.cameras.isEmpty else { return }
 
@@ -1011,8 +1166,9 @@ final class COLMAPExporter {
                 data.appendLE(Double(t_front.y))
                 data.appendLE(Double(t_front.z))
 
+                // The back image is seen from the rear lens's centre.
                 let R_back = Self.R_y_pi * Rc
-                let t_back = Self.R_y_pi * t_insta
+                let t_back = Self.R_y_pi * (t_insta - rearCentre)
                 let qB = Self.rotationToQuatWXYZ(R_back)
                 data.appendLE(sensorTypeCamera)
                 data.appendLE(ids.back)
@@ -1025,7 +1181,10 @@ final class COLMAPExporter {
                 for (faceIdx, camId) in tileCameraIds.sorted(by: { $0.key < $1.key }) {
                     let camFromPano = faceRotations[faceIdx]
                     let R_tile = camFromPano * R_insta * Self.arkitToColmap * rRotT
-                    let t_tile = camFromPano * t_insta
+                    // Rear-lens tiles are seen from the rear lens's centre.
+                    let lensCentre = InstaTileLayout.views[faceIdx].rearLens
+                        ? rearCentre : SIMD3<Float>(0, 0, 0)
+                    let t_tile = camFromPano * (t_insta - lensCentre)
                     let q = Self.rotationToQuatWXYZ(R_tile)
                     data.appendLE(sensorTypeCamera)
                     data.appendLE(camId)
@@ -1205,6 +1364,7 @@ final class COLMAPExporter {
         useFisheye: Bool,
         iphoneW: Int,
         iphoneH: Int,
+        iphoneMaps: [String: IphoneCommonCamera.Map],
         onStage: ((String) -> Void)? = nil
     ) throws {
         let fm = FileManager.default
@@ -1366,17 +1526,40 @@ final class COLMAPExporter {
                     + " \(scanIdx) mem=\(mem)MB")
             }
             scanIdx += 1
-            // iPhone RGB + mask
-            if let src = scan.iphoneImageURL, fm.fileExists(atPath: src.path) {
+            // iPhone RGB + mask, resampled to the shared camera
+            // (IphoneCommonCamera) unless its frame already matches it.
+            var iphoneMap = iphoneMaps[scan.scanName]
+            if iphoneMap?.isIdentity(width: iphoneW, height: iphoneH)
+                == true
+            {
+                iphoneMap = nil
+            }
+            if scan.exportsIphoneImage, let src = scan.iphoneImageURL,
+               fm.fileExists(atPath: src.path)
+            {
                 let dst = iphoneFaceDir.appendingPathComponent(
                     "\(scan.scanName).jpg"
                 )
-                try? fm.copyItem(at: src, to: dst)
+                let exif = ExposureMetadata.subset(fileAt: src)
+                if let map = iphoneMap {
+                    if !IphoneResampler.resampleJPEG(
+                        from: src, to: dst, map: map,
+                        width: iphoneW, height: iphoneH,
+                        quality: ExposureMetadata.jpegQuality, exif: exif)
+                    {
+                        let line = "\(scan.scanName): iPhone image"
+                            + " not resampled, copied unchanged"
+                        print("[Export] \(line)")
+                        ExportTrace.note(line)
+                        try? fm.removeItem(at: dst)
+                        try? fm.copyItem(at: src, to: dst)
+                    }
+                } else {
+                    try? fm.copyItem(at: src, to: dst)
+                }
                 if !iphoneExposureNoted {
                     iphoneExposureNoted = true
-                    noteExposure(
-                        "iPhone", ExposureMetadata.subset(fileAt: src),
-                        scan.scanName)
+                    noteExposure("iPhone", exif, scan.scanName)
                 }
 
                 if hasInsta360 {
@@ -1388,12 +1571,27 @@ final class COLMAPExporter {
                 }
             }
 
-            // Smoothed depth
-            if let src = scan.smoothedDepthBinURL, fm.fileExists(atPath: src.path) {
+            // Smoothed depth, resampled like its image (landscape map).
+            if scan.exportsIphoneImage, let src = scan.smoothedDepthBinURL,
+               fm.fileExists(atPath: src.path)
+            {
                 let dst = depthsDir.appendingPathComponent(
                     "\(scan.scanName)_depth_smoothed.bin"
                 )
-                try? fm.copyItem(at: src, to: dst)
+                if let map = iphoneMap {
+                    if !IphoneResampler.resampleDepth(
+                        from: src, to: dst, map: map,
+                        landscapeW: iphoneH, landscapeH: iphoneW,
+                        depthW: Self.lidarW, depthH: Self.lidarH)
+                    {
+                        print("[Export] \(scan.scanName): depth map"
+                            + " not resampled, copied unchanged")
+                        try? fm.removeItem(at: dst)
+                        try? fm.copyItem(at: src, to: dst)
+                    }
+                } else {
+                    try? fm.copyItem(at: src, to: dst)
+                }
             }
 
             // Insta360 images
@@ -1568,7 +1766,7 @@ final class COLMAPExporter {
                                     &fisheyePx,
                                     width: feSize,
                                     height: feSize,
-                                    quality: 0.92,
+                                    quality: ExposureMetadata.jpegQuality,
                                     exif: exposureExif,
                                     to: imgDst)
 
@@ -1615,7 +1813,7 @@ final class COLMAPExporter {
                                     &result.imagePx,
                                     width: feSize,
                                     height: feSize,
-                                    quality: 0.92,
+                                    quality: ExposureMetadata.jpegQuality,
                                     exif: exposureExif,
                                     to: imgDst)
 
@@ -1750,7 +1948,7 @@ final class COLMAPExporter {
                                         &tilePx,
                                         width: ts,
                                         height: ts,
-                                        quality: 0.92,
+                                        quality: ExposureMetadata.jpegQuality,
                                         exif: exposureExif,
                                         to: dst)
                                 }
@@ -1811,7 +2009,8 @@ final class COLMAPExporter {
                                     let cg = tile.cgImage
                                 {
                                     Self.writeJPEG(
-                                        cg, quality: 0.92,
+                                        cg,
+                                        quality: ExposureMetadata.jpegQuality,
                                         exif: exposureExif, to: dst)
                                 }
 
@@ -2274,6 +2473,75 @@ final class COLMAPExporter {
     }
 
     // MARK: - Blur detection
+
+    /// Motion blur expected in a scan's iPhone image, in pixels of the
+    /// saved JPEG: f (w + v / z) t, with the trajectory's angular rate w
+    /// and speed v over the 0.1 s around the frame, the EXIF exposure
+    /// time t and the median high-confidence LiDAR depth z (2 m if
+    /// unknown). Nil without a frame time inside the trajectory or an
+    /// exposure time. The sharpness score misses this blur in textured
+    /// rooms: in 2026-11-17_14-36-17 it dropped 1 of 99 frames, while 29
+    /// had over 5 px.
+    private static func predictedBlurPx(
+        scan: ScanExportData,
+        trajectory: [(timestamp: Double, pose: simd_float4x4)]?,
+        imgW: Int
+    ) -> Float? {
+        let dt = 0.05
+        guard let t = scan.frameTimestamp,
+              let traj = trajectory,
+              let start = traj.first?.timestamp,
+              let end = traj.last?.timestamp,
+              t - dt >= start, t + dt <= end,
+              let url = scan.iphoneImageURL,
+              let time = (ExposureMetadata.subset(fileAt: url)[
+                  kCGImagePropertyExifExposureTime as String]
+                  as? NSNumber)?.floatValue,
+              time > 0, time < 1,
+              let row0 = scan.intrinsics.first, let fRaw = row0.first,
+              fRaw > 0, scan.imageWidth > 0,
+              let p0 = interpolateTrajectory(traj, at: t - dt),
+              let p1 = interpolateTrajectory(traj, at: t + dt)
+        else { return nil }
+        let f = fRaw * Float(imgW) / Float(scan.imageWidth)
+        func rotation(_ m: simd_float4x4) -> simd_float3x3 {
+            simd_float3x3(
+                SIMD3(m.columns.0.x, m.columns.0.y, m.columns.0.z),
+                SIMD3(m.columns.1.x, m.columns.1.y, m.columns.1.z),
+                SIMD3(m.columns.2.x, m.columns.2.y, m.columns.2.z))
+        }
+        var angle = simd_quatf(
+            rotation(p0).transpose * rotation(p1)).angle
+        if angle > .pi { angle = 2 * .pi - angle }
+        let move = simd_length(SIMD3(
+            p1.columns.3.x - p0.columns.3.x,
+            p1.columns.3.y - p0.columns.3.y,
+            p1.columns.3.z - p0.columns.3.z))
+        let span = Float(2 * dt)
+        let z = medianHighConfidenceDepth(scan) ?? 2
+        return f * (angle + move / z) / span * time
+    }
+
+    /// Median LiDAR depth of a scan over its high-confidence pixels
+    /// beyond 0.2 m, or nil without any.
+    private static func medianHighConfidenceDepth(
+        _ scan: ScanExportData
+    ) -> Float? {
+        let n = lidarW * lidarH
+        guard let dURL = scan.depthBinURL,
+              let cURL = scan.confidenceBinURL,
+              let d = readFloats(dURL, count: n),
+              let c = readBytes(cURL, count: n)
+        else { return nil }
+        var z: [Float] = []
+        z.reserveCapacity(n)
+        for i in 0..<n where c[i] == 2 && d[i] > 0.2 && d[i].isFinite {
+            z.append(d[i])
+        }
+        guard !z.isEmpty else { return nil }
+        z.sort()
+        return z[z.count / 2]
+    }
 
     static func blurScore(
         imageURL: URL
@@ -2906,8 +3174,25 @@ struct ScanExportData {
     let depthBinURL: URL?
     let smoothedDepthBinURL: URL?
     let iphoneImageURL: URL?
-    let insta360ImageURLs: [String: URL]  // cameraId → ERP path
+    var insta360ImageURLs: [String: URL]  // cameraId → ERP path
     let insta360CommandTimestamp: Double?  // systemUptime when X5 capture was issued
+    /// ARKit time of the iPhone frame (pose.json timestamp, the
+    /// trajectory's clock), or nil if unknown.
+    var frameTimestamp: Double? = nil
+    /// Why the export leaves out this scan's iPhone image and its depth
+    /// map (blur, missing file), or nil if they're exported. The scan's
+    /// 360 shots and LiDAR points are exported either way.
+    var iphoneDropReason: String? = nil
+
+    /// Whether the export writes this scan's iPhone image.
+    var exportsIphoneImage: Bool { iphoneDropReason == nil }
+
+    /// The LiDAR confidence map saved next to depth.bin (UInt8 per depth
+    /// pixel; 0 low, 1 medium, 2 high).
+    var confidenceBinURL: URL? {
+        depthBinURL?.deletingLastPathComponent()
+            .appendingPathComponent("confidence.bin")
+    }
 }
 
 private struct ImageEntry {
@@ -2930,6 +3215,59 @@ private struct ColoredPoint {
     let r: UInt8
     let g: UInt8
     let b: UInt8
+}
+
+/// Merges LiDAR samples that fall in the same cube of a grid into one
+/// point at their mean position with their mean colour. Points keep the
+/// order their cubes were first hit in, so an export is repeatable.
+private struct LidarVoxelGrid {
+    let size: Float
+    private var index: [Int64: Int32] = [:]
+    private var sums: [SIMD3<Float>] = []
+    private var colours: [SIMD3<Float>] = []
+    private var counts: [Float] = []
+    /// Samples added.
+    private(set) var samples = 0
+
+    init(size: Float) { self.size = size }
+
+    mutating func add(_ p: SIMD3<Float>, _ r: UInt8, _ g: UInt8, _ b: UInt8) {
+        let k = (p / size).rounded(.down)
+        // Also false for NaN. 2^20 cubes each way is 15 km at 1.5 cm.
+        let lim: Float = 1_000_000
+        guard abs(k.x) < lim, abs(k.y) < lim, abs(k.z) < lim else { return }
+        let o: Int64 = 1 << 20
+        let kx: Int64 = Int64(k.x) + o
+        let ky: Int64 = Int64(k.y) + o
+        let kz: Int64 = Int64(k.z) + o
+        let key: Int64 = (kx << 42) | (ky << 21) | kz
+        let c = SIMD3<Float>(Float(r), Float(g), Float(b))
+        samples += 1
+        if let i = index[key] {
+            let j = Int(i)
+            sums[j] += p
+            colours[j] += c
+            counts[j] += 1
+        } else {
+            index[key] = Int32(sums.count)
+            sums.append(p)
+            colours.append(c)
+            counts.append(1)
+        }
+    }
+
+    func points() -> [ColoredPoint] {
+        sums.indices.map { i in
+            let n = counts[i]
+            let c = colours[i] / n
+            func byte(_ v: Float) -> UInt8 {
+                UInt8(min(max(v.rounded(), 0), 255))
+            }
+            return ColoredPoint(
+                position: sums[i] / n,
+                r: byte(c.x), g: byte(c.y), b: byte(c.z))
+        }
+    }
 }
 
 private struct TrackedPoint {

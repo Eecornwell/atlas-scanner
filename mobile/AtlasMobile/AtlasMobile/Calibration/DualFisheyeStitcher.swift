@@ -132,7 +132,7 @@ enum DualFisheyeStitcher {
             let cg: CGImage
             if origCG.width > maxSrcW {
                 guard let data = dualFisheye.jpegData(
-                    compressionQuality: 0.95
+                    compressionQuality: ExposureMetadata.jpegQuality
                 ), let source =
                     CGImageSourceCreateWithData(
                         data as CFData, nil

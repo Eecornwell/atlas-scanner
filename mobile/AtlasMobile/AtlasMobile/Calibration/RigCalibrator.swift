@@ -29,6 +29,9 @@ final class RigCalibrator {
         let correctionD: SIMD3<Float>
         /// For COLMAPExporter.setRigCorrection().
         let rigCorrectionForExport: simd_float3x3
+        /// For COLMAPExporter.setRigCorrection(_:shift:): correctionD if
+        /// the tiles agree on it, else zero (rig frame, metres).
+        let rigShiftForExport: SIMD3<Float>
     }
 
     struct Config {
@@ -49,6 +52,15 @@ final class RigCalibrator {
         var maxResidualDeg: Float = 2.0
         var maxCorrectionDeg: Float = 30.0
         var maxCorrectionCm: Float = 25.0
+        /// The centre move is applied only if at least minShiftTiles
+        /// tiles measured it and their median distance from it is at
+        /// most this. 2026-11-17_14-36-17: 18 tiles, about 1 cm.
+        var maxShiftSpreadCm: Float = 2.0
+        var minShiftTiles: Int = 6
+        /// When both lenses have at least 3 tiles, their medians must
+        /// agree within this, or the factory rear-lens centre doesn't fit
+        /// and the move isn't applied.
+        var maxLensDisagreementCm: Float = 3.0
         var x5ShutterDelay: Double = 1.0
         /// Number of X5 scans used, evenly spaced over the scans that
         /// have an X5 image. X5 images are processed one at a time,
@@ -317,6 +329,8 @@ final class RigCalibrator {
 
         var facesTotal = 0
         var x5Loaded = 0
+        // Rear lens centre (panorama frame) of each loaded X5 shot.
+        var rearCentres: [Int: SIMD3<Float>] = [:]
         for (xi, si) in calibX5.enumerated() {
             let scan = scans[si]
             guard let srcURL = scan.insta360ImageURLs
@@ -341,6 +355,8 @@ final class RigCalibrator {
                 log("lens model: " + (lensCalib?.summary
                     ?? "no factory calibration, nominal model"))
             }
+            rearCentres[si] = COLMAPExporter.rearLensCentreInPano(
+                lensCalib, model: camCfg.model)
 
             for fi in 0..<nFaces {
                 autoreleasepool {
@@ -622,19 +638,26 @@ final class RigCalibrator {
 
         var Qs: [simd_float3x3] = []
         var ds: [SIMD3<Float>] = []
+        var dRear: [Bool] = []
+        var levers: [SIMD3<Float>] = []
 
         for s in solved {
             let scan = scans[s.tid.scanIndex]
             let fR = faceRots[s.tid.faceIndex]
+            // A rear-lens tile is seen from the rear lens's centre, so
+            // its PnP centre is that, not the X5 (front lens) centre.
+            let rear = InstaTileLayout.views[s.tid.faceIndex].rearLens
+            let b: SIMD3<Float> = rear
+                ? (rearCentres[s.tid.scanIndex] ?? .zero) : .zero
 
             let x5Pose = interpX5(
                 scan: scan, traj: trajectory,
                 delay: config.x5ShutterDelay)
 
-            // Sensor_from_rig rotation (matches writeRigsBin)
+            // Sensor_from_rig (matches writeRigsBin)
             let S_R = fR * R_erp
                 * COLMAPExporter.arkitToColmap * rRotT
-            let S_t = fR * t_erp
+            let S_t = fR * (t_erp - b)
 
             // iPhone (rig ref) world-to-camera at X5 time
             let (R_l, t_mat) =
@@ -657,6 +680,10 @@ final class RigCalibrator {
             guard !d.x.isNaN, !d.y.isNaN,
                   !d.z.isNaN else { continue }
             ds.append(d)
+            dRear.append(rear)
+            // The seed's rear-lens offset in the rig frame (zero for the
+            // front lens); it turns with the X5, see below.
+            levers.append(S_R.transpose * (fR * b))
 
             Qs.append(Q)
         }
@@ -666,6 +693,13 @@ final class RigCalibrator {
                 fu: solved.count, ft: facesTotal)
         }
         let (Q_avg, keep) = robustRotMean(Qs)
+        // The rear lens sits at Q^T lever from the X5 centre, not at
+        // lever: take the difference out, so each d is the move of the
+        // X5 centre itself.
+        for i in ds.indices {
+            let turned: SIMD3<Float> = Q_avg.transpose * levers[i]
+            ds[i] -= turned - levers[i]
+        }
         let d_avg = medVec(ds.enumerated().compactMap {
             keep[$0.offset] ? $0.element : nil })
 
@@ -679,15 +713,53 @@ final class RigCalibrator {
         log(String(format:
             "correction %.2f° / %.1fcm; error %.2f° → %.2f°",
             corrDeg, corrCm, medBef, medAft))
+
+        // The centre move is applied when the tiles agree on it. Each
+        // lens's median is logged too: with the right rear-lens centre
+        // both lenses put the X5 in the same place.
+        let keptIdx = ds.indices.filter { keep[$0] }
+        let spreadCm = med(keptIdx.map {
+            length(ds[$0] - d_avg) }) * 100
+        var lensMedians: [SIMD3<Float>] = []
+        for (name, isRear) in [("front", false), ("rear", true)] {
+            let idx = keptIdx.filter { dRear[$0] == isRear }
+            guard !idx.isEmpty else { continue }
+            let m = medVec(idx.map { ds[$0] }) * 100
+            if idx.count >= 3 { lensMedians.append(m) }
+            log("\(name) lens tiles: \(idx.count), " + String(format:
+                "X5 centre move (%.1f, %.1f, %.1f) cm", m.x, m.y, m.z))
+        }
+        let lensGapCm = lensMedians.count == 2
+            ? length(lensMedians[0] - lensMedians[1]) : 0
+        var shiftFails: [String] = []
+        if keptIdx.count < config.minShiftTiles {
+            shiftFails.append("\(keptIdx.count) tiles, needs"
+                + " \(config.minShiftTiles)")
+        }
+        if spreadCm > config.maxShiftSpreadCm {
+            shiftFails.append(String(format: "spread %.1f cm > %.1f cm",
+                spreadCm, config.maxShiftSpreadCm))
+        }
+        if lensGapCm > config.maxLensDisagreementCm {
+            shiftFails.append(String(format:
+                "lenses disagree by %.1f cm > %.1f cm",
+                lensGapCm, config.maxLensDisagreementCm))
+        }
+        let shiftOK = shiftFails.isEmpty
+        let shiftNote = shiftOK
+            ? String(format: "centre move applied (%ld tiles agree"
+                + " within %.1f cm)", keptIdx.count, spreadCm)
+            : "centre move not applied ("
+                + shiftFails.joined(separator: "; ") + ")"
         // d_avg is in the rig frame (iPhone camera: x right, y down,
         // z forward), so in Camera Settings Mount Position terms it is
-        // forward = z, left = -x, up = -y. The export applies only the
-        // rotation; adding these to the Mount Position moves the X5 to
-        // where the images put it.
+        // forward = z, left = -x, up = -y. When applied, the export moves
+        // the X5 there itself; editing the Mount Position by the same
+        // amount does the same for later sessions.
         log(String(format:
-            "X5 position offset (not applied): forward %+.1f cm,"
-                + " left %+.1f cm, up %+.1f cm",
-            d_avg.z * 100, -d_avg.x * 100, -d_avg.y * 100))
+            "X5 centre move: forward %+.1f cm, left %+.1f cm,"
+                + " up %+.1f cm; ",
+            d_avg.z * 100, -d_avg.x * 100, -d_avg.y * 100) + shiftNote)
 
         // ── Phase 7: Quality gate ─────────────────────────
 
@@ -732,7 +804,8 @@ final class RigCalibrator {
                 correctionQ: Q_avg,
                 correctionD: d_avg,
                 rigCorrectionForExport:
-                    matrix_identity_float3x3)
+                    matrix_identity_float3x3,
+                rigShiftForExport: .zero)
         }
 
         // rigCorrection = pR^T * Q * pR
@@ -748,8 +821,8 @@ final class RigCalibrator {
         return Result(
             status: .applied,
             reason: String(format:
-                "%.2f° / %.1fcm; error %.2f° → %.2f°",
-                corrDeg, corrCm, medBef, medAft),
+                "%.2f° / %.1fcm; error %.2f° → %.2f°; ",
+                corrDeg, corrCm, medBef, medAft) + shiftNote,
             correctionAngleDeg: corrDeg,
             correctionShiftCm: corrCm,
             errorBeforeDeg: medBef,
@@ -758,7 +831,8 @@ final class RigCalibrator {
             facesTotal: facesTotal,
             correctionQ: Q_avg,
             correctionD: d_avg,
-            rigCorrectionForExport: rigCorr)
+            rigCorrectionForExport: rigCorr,
+            rigShiftForExport: shiftOK ? d_avg : .zero)
     }
 
     // MARK: - Projection matrices (portrait intrinsics)
@@ -847,7 +921,8 @@ final class RigCalibrator {
             facesUsed: 0, facesTotal: 0,
             correctionQ: matrix_identity_float3x3,
             correctionD: .zero,
-            rigCorrectionForExport: matrix_identity_float3x3)
+            rigCorrectionForExport: matrix_identity_float3x3,
+            rigShiftForExport: .zero)
     }
 
     private static func flag(
@@ -861,7 +936,8 @@ final class RigCalibrator {
             facesUsed: fu, facesTotal: ft,
             correctionQ: matrix_identity_float3x3,
             correctionD: .zero,
-            rigCorrectionForExport: matrix_identity_float3x3)
+            rigCorrectionForExport: matrix_identity_float3x3,
+            rigShiftForExport: .zero)
     }
 
     private static func obsKey(

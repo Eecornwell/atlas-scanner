@@ -210,7 +210,8 @@ final class DataRecorder {
                 smoothedDepthBinURL: FileManager.default.fileExists(atPath: smoothedURL.path) ? smoothedURL : nil,
                 iphoneImageURL: scanDir.appendingPathComponent("rgb.jpg"),
                 insta360ImageURLs: insta360URLs,
-                insta360CommandTimestamp: cmdTs
+                insta360CommandTimestamp: cmdTs,
+                frameTimestamp: pose.timestamp
             )
         }
     }
@@ -267,7 +268,7 @@ final class DataRecorder {
     /// trainer can read each iPhone image's exposure; the export copies
     /// this file into colmap/images/face_iphone. ImageIO writes the Exif
     /// dictionary given to it; before, CIContext.jpegRepresentation wrote
-    /// none of it. Quality 0.9.
+    /// none of it. Quality 1.0 (ExposureMetadata.jpegQuality).
     private func savePixelBufferAsJPEG(
         _ pixelBuffer: CVPixelBuffer, exif: [String: Any], to url: URL
     ) {
@@ -282,7 +283,8 @@ final class DataRecorder {
         else { return }
         CGImageDestinationAddImage(
             dest, cg,
-            ExposureMetadata.jpegProperties(quality: 0.9, exif: exif))
+            ExposureMetadata.jpegProperties(
+                quality: ExposureMetadata.jpegQuality, exif: exif))
         CGImageDestinationFinalize(dest)
     }
 
