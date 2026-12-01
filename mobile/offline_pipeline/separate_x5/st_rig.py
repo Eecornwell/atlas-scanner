@@ -15,7 +15,11 @@
    vertical, so each fy absorbs it). On bathroom 'after' it drifted to fy/fx 1.0115 and bent the model;
    with that camera and those poses held constant, the factory X5 model could not fit (lens b 20 px).
 Writes <work>/ba/final (iPhone camera written as PINHOLE fx = fy) and poses_ba.json.
-Gates: X5 and iPhone median reprojection <= max_ba_error_px; iPhone centres within max_arkit_offset_m.
+3. Independent check (quality.x5_vs_iphone): the raw X5 keypoints against points triangulated from the iPhone
+   alone. The BA drops observations that disagree, so its own errors can look fine on a bent model.
+   Bathroom 'after': lens a 1.9, lens b 2.5 fisheye px (median per frame); the bent model had lens b at 6.8.
+Gates: X5 and iPhone median reprojection <= max_ba_error_px; iPhone focal within 5% of ARKit; iPhone centres
+within max_arkit_offset_m; independent check <= max_x5_check_px for each lens with >= 20 frames to check.
 """
 import collections
 import json
@@ -30,6 +34,7 @@ from scipy.spatial.transform import Rotation
 
 import colmap_io as cio
 import common
+import quality
 import x5lens
 from st_align import umeyama
 
@@ -299,6 +304,11 @@ def main():
                                       t_a=Rt(rec.frames[f].rig_from_world)[1].tolist()) for fn, f in x5_frame.items()}),
              ba=dict(f=F, tilt=TILT, errors={g: dict(median=m, p90=p, n=n) for g, (m, p, n) in e1.items()}))
     json.dump(P, open(common.path(cfg, 'poses_ba.json'), 'w'), indent=1)
+    chk = quality.x5_vs_iphone(cfg['work'])
+    print('independent check, raw X5 keypoints vs points triangulated from the iPhone alone (fisheye px, median per '
+          'frame): ' + '; '.join(f'lens {L} p50 {chk[L]["p50"]} p90 {chk[L]["p90"]} ({chk[L]["frames"]} frames)'
+                                 if chk[L]['frames'] else f'lens {L}: no frame to check' for L in ('a', 'b'))
+          + f'; {chk["points"]} iPhone-only points', flush=True)
     x5e = max(e1.get('x5_lens0', (9,))[0], e1.get('x5_lens1', (9,))[0])
     ie = e1.get('iphone', (9,))[0]
     common.gate(x5e <= float(cfg['max_ba_error_px']), STAGE, f'X5 median reprojection {x5e:.2f} px after the rig BA')
@@ -307,10 +317,19 @@ def main():
                 f'iPhone focal {f_iph:.1f} px is {100 * (f_iph / ark_f - 1):+.1f}% from ARKit\'s {ark_f:.1f}')
     common.gate(off_m <= float(cfg['max_arkit_offset_m']), STAGE,
                 f'iPhone centres are {100 * off_m:.1f} cm from ARKit (median) after the rig BA')
+    lim = float(cfg.get('max_x5_check_px', 5.0))
+    for L in ('a', 'b'):
+        if chk[L]['frames'] >= 20:
+            common.gate(chk[L]['p50'] <= lim, STAGE,
+                        f'X5 lens {L} keypoints are {chk[L]["p50"]} fisheye px (median per frame) from the points '
+                        f'triangulated from the iPhone alone (limit max_x5_check_px {lim}; about 2 on a good run): the '
+                        f'model is bent or the lens rig does not fit. See README, Troubleshooting')
     common.report(cfg, STAGE, dict(x5_frames=len(x5_frame), points=rec.num_points3D(),
                                    x5_err_px=round(x5e, 3), iphone_err_px=round(ie, 3),
                                    iphone_focal=round(f_iph, 2), iphone_focal_vs_arkit_pct=round(100 * (f_iph / ark_f - 1), 2),
                                    arkit_offset_cm=round(100 * off_m, 2),
+                                   x5_check_a_px=chk['a'].get('p50'), x5_check_b_px=chk['b'].get('p50'),
+                                   x5_check_frames_a=chk['a']['frames'], x5_check_frames_b=chk['b']['frames'],
                                    rotation_change_deg_median=round(float(np.median(dr)), 3),
                                    seconds=round(time.time() - t_start)))
 

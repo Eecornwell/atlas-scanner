@@ -85,7 +85,7 @@ def main():
     fac = json.load(open(common.path(cfg, 'lens_factory.json')))
     disc_deg = float(cfg.get('disc_deg', 92.0))
     thr = float(cfg.get('static_std', 8.0))
-    model = YOLO(cfg['yolo_weights'])
+    model = YOLO(common.yolo_weights(cfg))
     size = I['x5_size']
     stats, checks = {}, []
     for k, L in ((0, 'a'), (1, 'b')):

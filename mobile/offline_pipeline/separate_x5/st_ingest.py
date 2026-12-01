@@ -2,7 +2,9 @@
 """Stage ingest: session, X5 factory calibration, X5 lens frames.
 
 Session (zip or folder): needs colmap/images/face_iphone, colmap/depths and the ARKit model
-colmap/sparse/0 (metres). A zip is unpacked into <work>/session once.
+colmap/sparse/0 (metres). A zip is unpacked into <work>/session once (again if the zip changes:
+<work>/session.source). The X5 frames are reused on a rerun only if images/frames.inputs matches the X5
+file, pairs_target, sample_fps, jpeg_quality and the frame-picking code.
 X5 factory lens model (Insta360 MEI V6) from the file's INFO record (insv_calib.py):
   video (.insv): values are in video pixels; lens a = stream 0 (track order handled by insv_calib).
   stills folder (raw dual-fisheye JPEGs, two lens circles side by side): values are halved to the
@@ -16,6 +18,7 @@ Gate: at least 40 X5 frames.
 """
 import csv
 import glob
+import inspect
 import json
 import os
 import subprocess
@@ -138,9 +141,12 @@ def main():
     cfg = common.work_arg()
     src = cfg['session']
     if os.path.isfile(src):
-        dst = common.path(cfg, 'session', '.')
-        if find_session(dst) is None:
+        dst = os.path.join(cfg['work'], 'session')
+        marker = os.path.join(cfg['work'], 'session.source')
+        sig = common.file_sig(src)
+        if not (common.cache_ok(marker, sig) and find_session(dst) is not None):
             print(f'unpacking {src}', flush=True)
+            common.cache_reset(marker, sig, dirs=[dst])
             zipfile.ZipFile(src).extractall(dst)
         src = dst
     sess = find_session(src)
@@ -167,12 +173,22 @@ def main():
           f'stream 0 = lens {fac["source"]["stream0_is_lens"]}', flush=True)
     json.dump(fac, open(common.path(cfg, 'lens_factory.json'), 'w'), indent=1)
 
-    dirs = [common.path(cfg, 'images', f'x5_lens{k}', '.') for k in (0, 1)]
-    if os.path.isfile(common.path(cfg, 'frames.csv')):
-        rows = list(csv.reader(open(common.path(cfg, 'frames.csv'))))[1:]
+    dirs = [os.path.join(cfg['work'], 'images', f'x5_lens{k}') for k in (0, 1)]
+    fcsv = common.path(cfg, 'frames.csv')
+    # the extracted frames are reused only if they come from this X5 input, with these settings and this
+    # frame-picking code (the source of the functions below)
+    code = ''.join(inspect.getsource(f) for f in (sharp, Stats, video_frames, still_frames))
+    fp = common.fingerprint(cfg, keys=('pairs_target', 'sample_fps', 'jpeg_quality'),
+                            extra=(common.file_sig(x5), kind, code))
+    marker = os.path.join(cfg['work'], 'images', 'frames.inputs')
+    if common.cache_ok(marker, fp) and os.path.isfile(fcsv):
+        rows = list(csv.reader(open(fcsv)))[1:]
         size = cv2.imread(os.path.join(dirs[0], rows[0][0])).shape[0]
         print(f'reusing {len(rows)} X5 frames')
     else:
+        common.cache_reset(marker, fp, dirs=dirs, files=[fcsv])
+        for d in dirs:
+            os.makedirs(d, exist_ok=True)
         rows, size = video_frames(cfg, x5, dirs) if kind == 'video' else still_frames(cfg, x5, dirs)
         with open(common.path(cfg, 'frames.csv'), 'w', newline='') as f:
             w = csv.writer(f)

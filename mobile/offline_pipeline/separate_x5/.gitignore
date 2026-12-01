@@ -1,0 +1,5 @@
+__pycache__/
+# YOLO weights, downloaded on first use (Ultralytics, AGPL-3.0); not committed
+weights/
+# per-machine paths (see settings.local.example.json)
+settings.local.json

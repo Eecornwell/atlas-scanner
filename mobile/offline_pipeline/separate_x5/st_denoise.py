@@ -2,7 +2,7 @@
 """Stage denoise (video only, after select): temporal denoise of both lenses of every X5 frame that
 selection.json uses -> <tdn_dir>/x5_lens0|1/<name>.jpg (default <work>/images_tdn).
 
-For each such frame the video is decoded around it (tdn_radius source frames on each side, at the
+For each such frame the video is decoded around it (tdn_radius, default 3, source frames on each side, at the
 video's own frame rate from ffprobe).
 The decoded frame that matches the stored frame best is the centre (guards against an off-by-one frame).
 Each neighbour is aligned to the centre with DIS optical flow (half resolution, upsampled) and averaged in
@@ -81,8 +81,15 @@ def main():
         common.report(cfg, STAGE, dict(skipped='stills: no neighbouring frames'))
         return
     size, fps_src = I['x5_size'], source_fps(cfg['x5'])
-    rad, sigma = int(cfg.get('tdn_radius', 2)), float(cfg.get('tdn_sigma', 6.0))
+    rad, sigma = int(cfg.get('tdn_radius', 3)), float(cfg.get('tdn_sigma', 6.0))
     out = cfg.get('tdn_dir') or common.path(cfg, 'images_tdn', '.')
+    # existing denoised frames are reused only if they come from this video, these frames, settings and code
+    fp = common.fingerprint(cfg, files=['frames.csv'], keys=('tdn_radius', 'tdn_sigma', 'jpeg_quality'),
+                            code=('st_denoise.py',), extra=(common.file_sig(cfg['x5']),))
+    marker = os.path.join(out, 'tdn.inputs')
+    if not common.cache_ok(marker, fp):
+        print(f'no denoised frames in {out} made from these inputs and settings: starting over', flush=True)
+        common.cache_reset(marker, fp, dirs=[os.path.join(out, f'x5_lens{k}') for k in (0, 1)])
     hw = ['-hwaccel', cfg['ffmpeg_hwaccel']] if cfg.get('ffmpeg_hwaccel') else []
     chosen = json.load(open(common.path(cfg, 'selection.json')))['x5']
     # both lenses of every selected frame: a view takes pixels beyond its lens field from the other lens
@@ -121,7 +128,7 @@ def main():
         print(f'noise (flat areas, grey levels) median {np.median(before):.2f} -> {np.median(after):.2f}; neighbour weight '
               f'median {np.median(weights):.2f}; centre offset from the expected frame {sorted(set(shifts))}', flush=True)
         common.gate(np.median(after) < np.median(before), STAGE, 'temporal denoise did not reduce the noise')
-    common.report(cfg, STAGE, dict(dir=out, frames=len(rows),
+    common.report(cfg, STAGE, dict(dir=out, frames=len(rows), radius=rad, sigma=sigma,
                                    noise_before=round(float(np.median(before)), 3) if before else None,
                                    noise_after=round(float(np.median(after)), 3) if after else None))
 

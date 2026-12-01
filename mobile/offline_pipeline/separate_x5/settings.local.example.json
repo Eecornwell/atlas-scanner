@@ -1,0 +1,7 @@
+{
+ "python_pycolmap": "C:\\Python312\\python.exe",
+ "python_open3d": "C:\\Program Files\\Python38\\python.exe",
+ "colmap_root": "D:\\COLMAP-3.9.1-windows-cuda",
+ "ffmpeg_dir": "C:\\ffmpeg-master-latest-win64-gpl-shared\\bin",
+ "ffmpeg_hwaccel": "cuda"
+}

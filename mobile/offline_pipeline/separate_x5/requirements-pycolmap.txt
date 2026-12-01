@@ -1,0 +1,8 @@
+# Interpreter `python_pycolmap`: stages ingest, colmap, align, rig, verify (and build.py itself).
+# Tested with Python 3.12.0 on Windows 11 (2026-11-29). pycolmap >= 4.2 is required (Rig/Frame/Sim3d API).
+#   C:\Python312\python.exe -m pip install -r requirements-pycolmap.txt
+numpy==1.26.2
+scipy==1.11.4
+opencv-python==4.10.0.84
+Pillow==10.1.0
+pycolmap==4.2.1

@@ -7,7 +7,8 @@ yolo11x-seg class 0 on the upright view (plus a 180-degree pass: the operator of
 edge upside down relative to the scene), dilated 20 px. The fisheye person masks miss people squeezed
 at the lens edge; on upright views they are found.
 Writes masks_views/<g>/<stem>.png, samples_views/<g>/<stem>.npz, check_views.jpg (views with the most
-person area). Resumable per view.
+person area). Resumable per view; masks_views/.inputs records what the outputs were made from, and the
+stage clears both folders when that changed (selection, poses, masks, X5 frames, mesh, weights, code).
 """
 import collections
 import json
@@ -32,7 +33,21 @@ def main():
     S = json.load(open(common.path(cfg, 'selection.json')))
     P = json.load(open(common.path(cfg, 'poses_ba.json')))
     f, tilt, ov = S['params']['f'], S['params']['tilt'], S['params']['overlap_deg']
-    model = YOLO(cfg['yolo_weights'])
+    weights = common.yolo_weights(cfg)
+    # Resume is per view file, so outputs made from other inputs would be kept silently: start over when the
+    # selection, poses, lens model, fisheye masks, X5 frames (raw or denoised), mesh, weights or code changed.
+    src = [common.x5_dir(cfg, V.GROUP[L]) for L in ('a', 'b')]
+    made_from = [os.path.join(os.path.dirname(src[0]), 'tdn.inputs'), os.path.join(cfg['work'], 'images', 'frames.inputs')]
+    fp = common.fingerprint(cfg, files=['selection.json', 'poses_ba.json', 'lens_factory.json', 'mesh_final.ply',
+                                        os.path.join('stages', 'masks.json')],
+                            code=('st_views.py', 'views.py', 'colorfit.py', 'x5lens.py'),
+                            extra=(*src, *(open(m).read().strip() if os.path.isfile(m) else '' for m in made_from),
+                                   common.file_sig(weights)))
+    marker = os.path.join(cfg['work'], 'masks_views', '.inputs')
+    if not common.cache_ok(marker, fp):
+        print('view masks and colour samples are missing or were made from other inputs: rendering every view', flush=True)
+        common.cache_reset(marker, fp, dirs=[os.path.join(cfg['work'], d) for d in ('masks_views', 'samples_views')])
+    model = YOLO(weights)
     kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41))
     mesh = o3d.io.read_triangle_mesh(common.path(cfg, 'mesh_final.ply'))
     scene = o3d.t.geometry.RaycastingScene()
