@@ -13,6 +13,14 @@ final class ARKitCapture: NSObject, ObservableObject {
     @Published var speedMps: Double = 0
     @Published var angularRateDps: Double = 0
     @Published var smoothedAngularRateDps: Double = 0
+    /// The latest correction ARKit made to its world (a jump of the camera
+    /// pose), about 0.2 s after it happened.
+    @Published var lastCorrection: TrackingCorrection?
+    /// The live check of the next photo (FrameQuality), about 5 times a
+    /// second: the most predicted blur and the fastest turn of the last
+    /// 0.2 s.
+    @Published var blurPx: Double?
+    @Published var turnRateDps: Double = 0
 
     var showDepthOverlay = false
     var showMesh = false {
@@ -30,8 +38,35 @@ final class ARKitCapture: NSObject, ObservableObject {
     private var lastSpeedPose: simd_float4x4?
     private var lastSpeedTimestamp: TimeInterval = 0
     private var angularRateHistory: [(time: TimeInterval, dps: Double)] = []
+    private var correctionDetector = TrackingCorrectionDetector()
+    private var qualityEstimator = FrameQualityEstimator()
+    private let qualityLock = NSLock()
+    /// Guarded by qualityLock.
+    private var latestQuality: FrameQuality?
+    /// The most blur and the fastest turn since blurPx and turnRateDps
+    /// were last published.
+    private var intervalBlurPx: Double?
+    private var intervalTurnDps: Double = 0
+
+    /// The FrameQuality of the latest frame, nil before the first. Safe on
+    /// any thread.
+    var frameQuality: FrameQuality? {
+        qualityLock.lock()
+        defer { qualityLock.unlock() }
+        return latestQuality
+    }
 
     func start() {
+        correctionDetector = TrackingCorrectionDetector()
+        lastCorrection = nil
+        qualityEstimator = FrameQualityEstimator()
+        qualityLock.lock()
+        latestQuality = nil
+        qualityLock.unlock()
+        intervalBlurPx = nil
+        intervalTurnDps = 0
+        blurPx = nil
+        turnRateDps = 0
         let config = ARWorldTrackingConfiguration()
         config.frameSemantics = [.sceneDepth, .smoothedSceneDepth]
         if showMesh && ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
@@ -134,12 +169,30 @@ extension ARKitCapture: ARSessionDelegate {
             timestamp: frame.timestamp,
             pose: frame.camera.transform
         )
+        if let correction = correctionDetector.add(
+            time: frame.timestamp, pose: frame.camera.transform)
+        {
+            DispatchQueue.main.async { self.lastCorrection = correction }
+        }
+        let quality = qualityEstimator.add(frame)
+        qualityLock.lock()
+        latestQuality = quality
+        qualityLock.unlock()
+        if let b = quality.blurPx {
+            intervalBlurPx = max(intervalBlurPx ?? 0, b)
+        }
+        intervalTurnDps = max(intervalTurnDps, quality.turnRateDps)
         
         // Record LiDAR frames between photos for denser coverage
         lidarFrameRecorder?.consider(frame)
 
         let dt = frame.timestamp - lastSpeedTimestamp
         if dt >= 0.2 {
+            // Published with the speed, so the overlay redraws once.
+            let blur = intervalBlurPx
+            let turn = intervalTurnDps
+            intervalBlurPx = nil
+            intervalTurnDps = 0
             if let prev = lastSpeedPose {
                 let cur = frame.camera.transform
                 let dx = cur.columns.3 - prev.columns.3
@@ -180,6 +233,8 @@ extension ARKitCapture: ARSessionDelegate {
                     self.speedMps = speed
                     self.angularRateDps = rateDps
                     self.smoothedAngularRateDps = smoothed
+                    self.blurPx = blur
+                    self.turnRateDps = turn
                 }
             }
             lastSpeedPose = frame.camera.transform

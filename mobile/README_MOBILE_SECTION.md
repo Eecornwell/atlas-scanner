@@ -120,6 +120,13 @@ python3 enhance_server.py
 # Enter this URL in the app under Host Processing mode
 ```
 
+#### X5 recorded separately (no rig)
+
+When the Insta360 X5 was recorded on its own (the app never connected to it, so the iPhone and
+the X5 share no clock), `offline_pipeline/separate_x5` builds a splat training zip from the
+session export plus the X5 `.insv` video or stills. It registers the X5 from the images; setup,
+the command and the review steps are in `offline_pipeline/separate_x5/README.md`.
+
 #### On-device CoreML models
 
 Run once on a Mac to convert PromptDA and StableNormal to CoreML:

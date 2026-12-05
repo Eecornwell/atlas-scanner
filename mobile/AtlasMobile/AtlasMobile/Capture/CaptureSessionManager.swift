@@ -70,6 +70,24 @@ final class CaptureSessionManager: ObservableObject {
     @Published var smoothedAngularRateDps: Double = 0
     @Published var freeSpaceGB: Double = 0
     @Published var x5HoldSteady = false
+    /// The live check of the next iPhone photo (ARKitCapture.blurPx and
+    /// turnRateDps).
+    @Published var blurPx: Double?
+    @Published var turnRateDps: Double = 0
+    /// Why a scan waits for a sharp photo, for the overlay: in manual
+    /// capture from the press of the shutter (waitForSharpPhoto), in auto
+    /// capture once a due scan has waited scanWaitNotice (autoScanDue).
+    /// Nil while no scan waits.
+    @Published private(set) var scanWait: FrameQuality.Problem?
+    /// The mini-map is shown (MiniMapPanel).
+    @Published var showMiniMap = false
+    /// Shown until dismissed after ARKit made a large correction to its world
+    /// (TrackingCorrection.isLarge) during this session.
+    @Published var trackingWarning: String?
+    /// Large ARKit corrections since the first scan of this session.
+    @Published var largeCorrectionCount = 0
+    private var correctionSink: AnyCancellable?
+    private var trackingLogSink: AnyCancellable?
     private var x5HoldTask: Task<Void, Never>?
     /// Motion windows of 360 shots whose takePicture has gone out, by
     /// scan, until the shot's capture returns (x5CommandSent,
@@ -79,6 +97,21 @@ final class CaptureSessionManager: ObservableObject {
     ] = [:]
     private var connectTask: Task<Void, Never>?
     private var diskSpaceTimer: Timer?
+    /// Auto capture (autoScanDue): the pose and time (systemUptime) of the
+    /// last scan, the pose of the last 360 shot, and when the current wait
+    /// for a sharp photo began.
+    private var lastScanPose: simd_float4x4?
+    private var lastScanTime = -TimeInterval.infinity
+    private var lastX5Pose: simd_float4x4?
+    private var scanWaitStart: TimeInterval?
+    /// Where the phone was when a scan's takePicture went out, until the
+    /// shot ends (x5ShotEnded), for the 360 guide.
+    private var x5ShotStarts: [
+        Int: (position: SIMD3<Float>, commandTs: Double)
+    ] = [:]
+    /// The session's scans for the mini-map, by scan index.
+    private var mapScans: [MiniMapScan] = []
+    private var miniMapCoverage = MiniMapCoverage()
 
     init() {
         arkitCapture.$trackingState
@@ -96,7 +129,53 @@ final class CaptureSessionManager: ObservableObject {
         arkitCapture.$smoothedAngularRateDps
             .receive(on: DispatchQueue.main)
             .assign(to: &$smoothedAngularRateDps)
+        arkitCapture.$blurPx
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$blurPx)
+        arkitCapture.$turnRateDps
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$turnRateDps)
+        correctionSink = arkitCapture.$lastCorrection
+            .compactMap { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] correction in
+                self?.trackingCorrected(correction)
+            }
+        // Tracking-state changes go to capture_log.txt (not the on-screen
+        // log, where "limited" flickers would crowd out the camera lines),
+        // so a session shows whether ARKit was relocalizing or limited when
+        // it jumped.
+        trackingLogSink = arkitCapture.$trackingState
+            .map { ARKitCapture.trackingLabel($0) }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] label in
+                self?.appendToCaptureLog("ARKit tracking: \(label)")
+            }
         updateFreeSpace()
+    }
+
+    /// Logs every ARKit correction. A large one means the scans before and
+    /// after it won't line up (the processing keeps only the part with the
+    /// most images), so it also warns. Ignored before the first scan: ARKit
+    /// turns its world once while it starts up.
+    private func trackingCorrected(_ c: TrackingCorrection) {
+        guard isSessionActive, !isEndingSession else { return }
+        let after = scanCount > 0
+            ? "after scan#\(scanCount - 1)" : "before the first scan"
+        logMessage(String(
+            format: "ARKit correction: %.0f cm, %+.1f° %@%@",
+            c.shiftM * 100, c.yawDeg, after,
+            c.isLarge ? " (large)" : ""))
+        guard c.isLarge, scanCount > 0 else { return }
+        largeCorrectionCount += 1
+        trackingWarning = String(
+            format: "Tracking jumped %.0f cm, %.1f°. Scans before and"
+                + " after this point won't line up, and processing keeps"
+                + " only the larger part. To cover the rest, end this"
+                + " session and start a new one.",
+            c.shiftM * 100, abs(c.yawDeg))
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
     }
 
     /// Shows "Hold still" from the start of a 360 shot until 1.5 s after
@@ -131,7 +210,8 @@ final class CaptureSessionManager: ObservableObject {
     /// later and starts the shot's motion window at the command, so the
     /// export's motion filter (COLMAPExporter.x5MaxMeanDps) measures the
     /// shot itself. Another camera's command for the same scan moves the
-    /// end of the hold but keeps the first window.
+    /// end of the hold but keeps the first window. The 360 guide and the
+    /// mini-map show the shot in flight from here until x5ShotEnded.
     private func x5CommandSent(scanIndex: Int, at commandTs: Double) {
         let now = ProcessInfo.processInfo.systemUptime
         endX5Hold(after: commandTs + 1.5 - now)
@@ -142,6 +222,13 @@ final class CaptureSessionManager: ObservableObject {
                 startTime: commandTs
             )
         }
+        if let pose = trajectoryRecorder?.latestPose() {
+            let position = FrameQualityEstimator.position(pose)
+            x5ShotStarts[scanIndex] = (
+                position: position, commandTs: commandTs)
+            panoramaGuide?.shotSent(at: position)
+        }
+        markMapScan(scanIndex, .pending)
     }
 
     /// The motion window of `scanIndex`'s shot, once its 1.5 s have
@@ -156,6 +243,43 @@ final class CaptureSessionManager: ObservableObject {
             return nil
         }
         return await task.value
+    }
+
+    /// Tells the 360 guide and the mini-map how scan `scanIndex`'s 360
+    /// shot ended. The shot was taken where the phone was at the shutter
+    /// (the command plus COLMAPExporter.x5ShutterDelay). It's good when a
+    /// photo came back and the phone turned slowly enough for the export
+    /// to keep it (COLMAPExporter.x5MaxMeanDps). Without a takePicture
+    /// there was no shot.
+    private func x5ShotEnded(
+        scanIndex: Int,
+        results: [Insta360CaptureResult],
+        motion: (peakDps: Double, meanDps: Double)?
+    ) {
+        guard let start = x5ShotStarts.removeValue(forKey: scanIndex)
+        else {
+            panoramaGuide?.shotFinished(nil)
+            markMapScan(scanIndex, nil)
+            return
+        }
+        let shutter = trajectoryRecorder?.interpolatePose(
+            at: start.commandTs + COLMAPExporter.x5ShutterDelay)
+        let position = shutter.map {
+            FrameQualityEstimator.position($0)
+        } ?? start.position
+        let photo = results.contains { !$0.mediaIdentifier.isEmpty }
+        let steady = (motion?.meanDps ?? .infinity)
+            <= COLMAPExporter.x5MaxMeanDps
+        panoramaGuide?.shotFinished(PanoramaGuide.Shot(
+            position: position, good: photo && steady))
+        let shot: MiniMapScan.Shot = photo
+            ? (steady ? .good : .moved) : .failed
+        markMapScan(scanIndex, shot)
+    }
+
+    private func markMapScan(_ scanIndex: Int, _ shot: MiniMapScan.Shot?) {
+        guard mapScans.indices.contains(scanIndex) else { return }
+        mapScans[scanIndex].shot = shot
     }
 
     private func recordMotionWindow(
@@ -260,10 +384,19 @@ final class CaptureSessionManager: ObservableObject {
         showExportSheet = false
         exportError = nil
         lastCapturedThumbnail = nil
+        trackingWarning = nil
+        largeCorrectionCount = 0
         captureTiming = "[\(Self.buildTag)]"
         teardownStage = ""
         isInsta360Busy = false
         insta360CommandCount = 0
+        lastScanPose = nil
+        lastScanTime = -.infinity
+        lastX5Pose = nil
+        clearScanWait()
+        x5ShotStarts = [:]
+        mapScans = []
+        miniMapCoverage = MiniMapCoverage()
 
         insta360Manager = Insta360CaptureManager()
         connectionLog = []
@@ -364,11 +497,22 @@ final class CaptureSessionManager: ObservableObject {
             scanInProgress = false
         }
 
+        let fast = isAutoCapturing
+        // Auto capture only starts scans with a sharp photo (autoScanDue).
+        if !fast, let problem = await waitForSharpPhoto(),
+           isSessionActive, !isEndingSession
+        {
+            logMessage("no sharp photo in \(Self.manualSharpWait) s"
+                + " (\(problem)), taking the scan anyway")
+        }
+        guard isSessionActive, !isEndingSession else { return }
+
         let t0 = ContinuousClock.now
 
         guard let arkitFrame = arkitCapture.captureCurrentFrame() else {
             return
         }
+        let quality = arkitCapture.frameQuality
         let frameAge = CACurrentMediaTime()
             - arkitFrame.timestamp
         let nearestTrajTs = trajectoryRecorder?
@@ -376,7 +520,10 @@ final class CaptureSessionManager: ObservableObject {
 
         let currentScan = scanCount
         scanCount += 1
-        let fast = isAutoCapturing
+        lastScanPose = arkitFrame.pose
+        lastScanTime = ProcessInfo.processInfo.systemUptime
+        mapScans.append(MiniMapScan(position: SIMD2(
+            arkitFrame.pose.columns.3.x, arkitFrame.pose.columns.3.z)))
 
         let frameAgeMs = frameAge * 1000
         let trajDeltaMs: Double? = nearestTrajTs.map {
@@ -390,13 +537,31 @@ final class CaptureSessionManager: ObservableObject {
         } else {
             trajDelta = "trajΔ=n/a"
         }
+        // The live photo check at the shutter, and how long the scan
+        // waited for it.
+        var qualityTag = ""
+        if let q = quality {
+            qualityTag = q.blurPx.map {
+                String(format: " blur=%.1fpx", $0)
+            } ?? " blur=n/a"
+            qualityTag += String(format: " turn=%.0f°/s", q.turnRateDps)
+            if !q.trackingNormal {
+                qualityTag += " tracking=limited"
+            }
+        }
+        if let start = scanWaitStart {
+            qualityTag += String(
+                format: " waited=%.1fs",
+                ProcessInfo.processInfo.systemUptime - start)
+            scanWaitStart = nil
+        }
         logMessage(
             String(
                 format: "scan#%d age=%.1fms %@",
                 currentScan,
                 frameAgeMs,
                 trajDelta
-            )
+            ) + qualityTag
         )
 
         if !fast {
@@ -415,7 +580,7 @@ final class CaptureSessionManager: ObservableObject {
         if fast {
             let activeCams = enabledCameras
             var sent360 = false
-            let motionOk = smoothedAngularRateDps < 2.0
+            let motionOk = smoothedAngularRateDps < Self.x5SteadyDps
             if !isInsta360Busy, !activeCams.isEmpty,
                isAutoCapturing, motionOk
             {
@@ -423,6 +588,7 @@ final class CaptureSessionManager: ObservableObject {
                 insta360CommandCount += 1
                 let cmdNum = insta360CommandCount
                 sent360 = true
+                lastX5Pose = arkitFrame.pose
                 beginX5Hold()
                 let manager = insta360Manager
                 let scan = currentScan
@@ -463,6 +629,11 @@ final class CaptureSessionManager: ObservableObject {
                         )
                     let motion = await self?.finishX5Motion(
                         scanIndex: scan
+                    )
+                    self?.x5ShotEnded(
+                        scanIndex: scan,
+                        results: captureResults,
+                        motion: motion
                     )
                     self?.logMessage(String(
                         format: "360#%d scan#%d"
@@ -546,6 +717,7 @@ final class CaptureSessionManager: ObservableObject {
             var manualMotion: (peakDps: Double, meanDps: Double)?
             let manualCams = enabledCameras
             if !manualCams.isEmpty {
+                lastX5Pose = arkitFrame.pose
                 if smoothedAngularRateDps >= 2.0 {
                     logMessage("waiting for steady…")
                     x5HoldSteady = true
@@ -586,9 +758,15 @@ final class CaptureSessionManager: ObservableObject {
                             )
                         }
                     )
-                let motion = await finishX5Motion(
+                let shotMotion = await finishX5Motion(
                     scanIndex: currentScan
-                ) ?? (peakDps: 0, meanDps: 0)
+                )
+                x5ShotEnded(
+                    scanIndex: currentScan,
+                    results: insta360Results,
+                    motion: shotMotion
+                )
+                let motion = shotMotion ?? (peakDps: 0, meanDps: 0)
                 manualMotion = motion
                 logMessage(String(
                     format: "X5 scan#%d"
@@ -691,29 +869,154 @@ final class CaptureSessionManager: ObservableObject {
     private var autoCaptureTask: Task<Void, Never>?
     private var insta360BackgroundTask: Task<Void, Never>?
 
-    private static let autoCaptureCooldown: UInt64 = 2_500_000_000
+    /// Auto capture takes a scan once the phone has moved this far or
+    /// turned this much since the last scan, at least autoScanMinInterval
+    /// after it, and only with a sharp photo (FrameQuality.problem nil).
+    /// Replayed on the walks of sessions 2026-12-03 and 2026-12-01 (these
+    /// rules, the 360 camera busy 11.5 s per shot), this took 132 and 99
+    /// scans, 5 and 0 of them over the export's 5 px blur limit, and 22
+    /// and 13 360 shots (the sessions had 19 and 14). The 2.5 s timer it
+    /// replaces took 114 and 126 scans, of which the limit kept 68 and 84.
+    /// A due scan waited 0.6-0.7 s (median; 90% within 3 s) for a sharp
+    /// photo.
+    private static let autoScanMoveM: Float = 0.25
+    private static let autoScanTurnDeg: Float = 15
+    private static let autoScanMinInterval: TimeInterval = 1.0
+    /// A scan is also due for the 360 camera when it's free, the rig is
+    /// steady (x5SteadyDps), and the rig has moved or turned this much
+    /// since the last 360 shot. The movement trigger alone fires while the
+    /// rig moves, when the camera doesn't fire, so 360 shots would be
+    /// rare.
+    private static let autoX5MoveM: Float = 0.3
+    private static let autoX5TurnDeg: Float = 30
+    /// The 360 camera fires on an auto scan when the smoothed turn rate is
+    /// under this.
+    private static let x5SteadyDps = 2.0
+    /// The manual shutter waits this long for a sharp photo, then takes
+    /// the scan anyway.
+    private static let manualSharpWait: TimeInterval = 1.5
+    /// Auto capture tells the user (scanWait) once a due scan has waited
+    /// this long. Shown at once, the warning would be on for about two
+    /// thirds of a walk (63% and 71% in the replays); most waits end
+    /// within a second, and from 1 s it was on for 12%.
+    private static let scanWaitNotice: TimeInterval = 1.0
     private var isInsta360Busy = false
     /// True while captureScan() runs, so teardown can wait for it.
     private var scanInProgress = false
     private var insta360CommandCount = 0
 
+    /// Takes scans while auto capture is on: checks every 50 ms whether
+    /// one is due (autoScanDue).
     func startAutoCapture() {
         guard isSessionActive, !isAutoCapturing else { return }
         isAutoCapturing = true
         autoCaptureTask = Task {
             while isAutoCapturing && isSessionActive && !isEndingSession {
-                let start = ContinuousClock.now
-                await captureScan()
-                let elapsed = ContinuousClock.now - start
-                let minInterval = Duration.nanoseconds(
-                    Self.autoCaptureCooldown
-                )
-                if elapsed < minInterval {
-                    try? await Task.sleep(for: minInterval - elapsed)
+                if autoScanDue() {
+                    await captureScan()
                 }
+                try? await Task.sleep(for: .milliseconds(50))
             }
+            clearScanWait()
             isAutoCapturing = false
         }
+    }
+
+    /// Auto capture: whether to take a scan now. A scan is due once the
+    /// phone has moved autoScanMoveM or turned autoScanTurnDeg since the
+    /// last one, or for the 360 camera (autoX5MoveM). It waits until
+    /// autoScanMinInterval after the last scan and for a sharp photo;
+    /// after scanWaitNotice, scanWait says why it waits.
+    private func autoScanDue() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard isReadyToCapture, !isEndingSession,
+              now - lastScanTime >= Self.autoScanMinInterval,
+              let pose = trajectoryRecorder?.latestPose()
+        else {
+            clearScanWait()
+            return false
+        }
+        let due = lastScanPose.map {
+            Self.hasMoved(
+                from: $0, to: pose,
+                metres: Self.autoScanMoveM, degrees: Self.autoScanTurnDeg)
+        } ?? true
+        let x5Moved = lastX5Pose.map {
+            Self.hasMoved(
+                from: $0, to: pose,
+                metres: Self.autoX5MoveM, degrees: Self.autoX5TurnDeg)
+        } ?? true
+        let x5Ready = !isInsta360Busy && !enabledCameras.isEmpty
+            && smoothedAngularRateDps < Self.x5SteadyDps
+        let x5Due = x5Ready && x5Moved
+        guard due || x5Due else {
+            clearScanWait()
+            return false
+        }
+        if let problem = currentScanWait() {
+            let start = scanWaitStart ?? now
+            scanWaitStart = start
+            if now - start >= Self.scanWaitNotice {
+                publishScanWait(problem)
+            }
+            return false
+        }
+        publishScanWait(nil)
+        return true
+    }
+
+    /// Manual shutter: waits up to manualSharpWait for a sharp photo.
+    /// Returns why the photo still isn't sharp if the time ran out.
+    private func waitForSharpPhoto() async -> FrameQuality.Problem? {
+        let start = ProcessInfo.processInfo.systemUptime
+        var problem = currentScanWait()
+        while let p = problem, isSessionActive, !isEndingSession,
+              ProcessInfo.processInfo.systemUptime - start
+                < Self.manualSharpWait
+        {
+            if scanWaitStart == nil {
+                scanWaitStart = start
+            }
+            publishScanWait(p)
+            try? await Task.sleep(for: .milliseconds(20))
+            problem = currentScanWait()
+        }
+        publishScanWait(nil)
+        return problem
+    }
+
+    /// Why a photo taken now wouldn't be sharp (FrameQuality.problem), nil
+    /// if it would be. No frame for 0.5 s counts as lost tracking.
+    private func currentScanWait() -> FrameQuality.Problem? {
+        guard let q = arkitCapture.frameQuality,
+              ProcessInfo.processInfo.systemUptime - q.timestamp < 0.5
+        else { return .tracking }
+        return q.problem
+    }
+
+    private func publishScanWait(_ problem: FrameQuality.Problem?) {
+        if scanWait != problem {
+            scanWait = problem
+        }
+    }
+
+    /// No scan waits any more.
+    private func clearScanWait() {
+        scanWaitStart = nil
+        publishScanWait(nil)
+    }
+
+    /// The phone moved at least `metres` or turned at least `degrees`
+    /// from pose a to pose b.
+    private static func hasMoved(
+        from a: simd_float4x4, to b: simd_float4x4,
+        metres: Float, degrees: Float
+    ) -> Bool {
+        let moved = simd_distance(
+            FrameQualityEstimator.position(a),
+            FrameQualityEstimator.position(b))
+        let turned = FrameQualityEstimator.rotationAngle(from: a, to: b)
+        return moved >= metres || turned * 180 / Float.pi >= degrees
     }
 
     func stopAutoCapture() async {
@@ -751,7 +1054,7 @@ final class CaptureSessionManager: ObservableObject {
         logMessage("STOP: task done")
     }
 
-    private static let buildTag = "12h"
+    private static let buildTag = "12i"
 
     func endSession() async {
         guard isSessionActive, !isEndingSession else { return }
@@ -842,6 +1145,8 @@ final class CaptureSessionManager: ObservableObject {
         panoramaGuide = nil
         showCoverage = false
         showPanoramaGuide = false
+        mapScans = []
+        x5ShotStarts = [:]
 
         let scans: [ScanExportData]
         let config = insta360Manager.cameraConfig
@@ -901,6 +1206,39 @@ final class CaptureSessionManager: ObservableObject {
         let snap = guide.snapshot()
         let phone = arkitCapture.session?.currentFrame?.camera.transform
         return PanoramaGuide.hint(for: snap, phone: phone)
+    }
+
+    // MARK: - Mini-map
+
+    /// What the mini-map draws now (MiniMapPanel and MiniMapSheet ask
+    /// twice a second).
+    func miniMapModel() -> MiniMapModel {
+        var model = MiniMapModel()
+        guard isSessionActive, let trajectory = trajectoryRecorder else {
+            return model
+        }
+        // Every 6th pose (10 a second), points at least 5 cm apart.
+        for p in trajectory.positions(every: 6) {
+            let q = SIMD2<Float>(p.x, p.z)
+            if let last = model.path.last, simd_distance(last, q) < 0.05 {
+                continue
+            }
+            model.path.append(q)
+        }
+        model.scans = mapScans
+        if let pose = trajectory.latestPose() {
+            model.phone = SIMD2(pose.columns.3.x, pose.columns.3.z)
+            // Where the camera looks (its -z), seen from above.
+            let ahead = SIMD2<Float>(-pose.columns.2.x, -pose.columns.2.z)
+            if simd_length(ahead) > 0.1 {
+                model.heading = simd_normalize(ahead)
+            }
+        }
+        model.coverage = miniMapCoverage.layer(of: coverageMap)
+        if showPanoramaGuide {
+            model.target = panoramaGuide?.snapshot().target?.center
+        }
+        return model
     }
 
     func dismissCalibCheck() {

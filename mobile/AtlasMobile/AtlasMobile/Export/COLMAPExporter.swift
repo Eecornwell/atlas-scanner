@@ -379,26 +379,40 @@ final class COLMAPExporter {
         print("[Export] \(blurLine)")
         ExportTrace.note(blurLine)
 
-        // A blurred iPhone image (low sharpness score or motion blur)
-        // is left out with its depth map; the scan's 360 shots and
-        // LiDAR points stay. Before, a low score dropped the whole scan
-        // with its 360 shot. A low-scoring X5 shot drops only that
-        // shot and keeps the scan's iPhone frame.
+        // A blurred iPhone image is left out with its depth map; the
+        // scan's 360 shots and LiDAR points stay. The motion-blur
+        // estimate decides when there is one. The sharpness score
+        // (Laplacian variance) decides only for images without an
+        // estimate: it measures fine texture, so it is low for sharp
+        // photos of plain walls too. In 2026-12-01_22-17-58 it left out
+        // 40 of 126 iPhone images, 24 of them with no more than 5 px of
+        // predicted blur. A low-scoring X5 shot drops only that shot
+        // and keeps the scan's iPhone frame.
         var filteredScans: [ScanExportData] = []
         var droppedX5: [String] = []
+        var scoreOnly = 0  // images without a motion-blur estimate
+        var lowScoreKept = 0  // low score, little predicted blur
         for (i, scan) in scans.enumerated() {
             var kept = scan
             if let url = scan.iphoneImageURL,
                fm.fileExists(atPath: url.path)
             {
-                if let score = iphoneScores[i],
-                   score < Self.blurThreshold
-                {
-                    kept.iphoneDropReason = String(
-                        format: "sharpness %.0f", score)
-                } else if let px = iphoneBlurPx[i], px > blurLimit {
-                    kept.iphoneDropReason = String(
-                        format: "motion blur %.1f px", px)
+                let lowScore = iphoneScores[i].map {
+                    $0 < Self.blurThreshold
+                } ?? false
+                if let px = iphoneBlurPx[i] {
+                    if px > blurLimit {
+                        kept.iphoneDropReason = String(
+                            format: "motion blur %.1f px", px)
+                    } else if lowScore {
+                        lowScoreKept += 1
+                    }
+                } else {
+                    scoreOnly += 1
+                    if lowScore, let score = iphoneScores[i] {
+                        kept.iphoneDropReason = String(
+                            format: "sharpness %.0f", score)
+                    }
                 }
             } else {
                 kept.iphoneDropReason = "no image"
@@ -426,6 +440,17 @@ final class COLMAPExporter {
                 "[Export] dropped \(droppedX5.count) X5 shots,"
                 + " kept their iPhone frames: "
                 + droppedX5.joined(separator: ", "))
+        }
+        if scoreOnly > 0 || lowScoreKept > 0 {
+            let line = String(
+                format: "iPhone sharpness check (score < %.0f) used for"
+                    + " the %ld images without a motion-blur estimate;"
+                    + " kept %ld images that score below it but have"
+                    + " at most %.1f px of predicted blur (little"
+                    + " texture, e.g. plain walls)",
+                Self.blurThreshold, scoreOnly, lowScoreKept, blurLimit)
+            print("[Export] \(line)")
+            ExportTrace.note(line)
         }
         if !filteredScans.contains(where: \.exportsIphoneImage) {
             // Blurred images rather than none.
@@ -3302,9 +3327,11 @@ private extension Data {
 
 // MARK: - ARKit tracking check
 
-/// Flags ARKit position jumps (tracking corrections) and scans taken
-/// while tracking was limited, so a session whose ARKit poses need
-/// replacing by SfM can be spotted on the phone.
+/// Flags ARKit's corrections of its world (TrackingCorrection) and scans
+/// taken while tracking was limited, so a session whose poses won't line up
+/// can be spotted on the phone. A large correction splits the session: the
+/// processing pipeline keeps only the part with the most images
+/// (bundle_adjust_model.py, relocalised_frames), and the summary names it.
 enum ARKitTrackingCheck {
     struct Jump: Codable {
         /// Seconds since the first trajectory pose.
@@ -3318,13 +3345,28 @@ enum ARKitTrackingCheck {
         let state: String
     }
 
+    /// A TrackingCorrection between the first and the last scan.
+    struct Correction: Codable {
+        /// Seconds since the first trajectory pose.
+        let time: Double
+        let shiftCm: Float
+        let yawDeg: Float
+        /// TrackingCorrection.isLarge: the scans before and after it don't
+        /// line up.
+        let large: Bool
+        /// The first scan whose iPhone frame came after it, or "end".
+        let firstScanAfter: String
+    }
+
     struct Result: Codable {
         let jumps: [Jump]
+        let corrections: [Correction]
         let limitedScans: [LimitedScan]
         let summary: String
 
         var hasIssues: Bool {
             !jumps.isEmpty || !limitedScans.isEmpty
+                || corrections.contains(where: \.large)
         }
     }
 
@@ -3341,6 +3383,10 @@ enum ARKitTrackingCheck {
         // Scan times and tracking states come from each pose.json.
         var scanTimes: [(t: Double, name: String)] = []
         var limited: [LimitedScan] = []
+        // Capture times of the export's frames, as the pipeline places them:
+        // the iPhone image (1 image) and each 360 shot at its command time
+        // plus x5ShutterDelay (8 tiles).
+        var frames: [(t: Double, scan: String, images: Int)] = []
         let iphoneDir = sessionDirectory
             .appendingPathComponent("raw/iphone")
         let dirs = ((try? FileManager.default.contentsOfDirectory(
@@ -3355,6 +3401,12 @@ enum ARKitTrackingCheck {
             else { continue }
             let name = dir.lastPathComponent
             scanTimes.append((t: pose.timestamp, name: name))
+            frames.append((t: pose.timestamp, scan: name, images: 1))
+            for c in pose.insta360Captures {
+                frames.append((
+                    t: c.commandTimestamp + COLMAPExporter.x5ShutterDelay,
+                    scan: name, images: 8))
+            }
             if let state = pose.trackingState, state != "normal" {
                 limited.append(LimitedScan(scan: name, state: state))
             }
@@ -3383,16 +3435,73 @@ enum ARKitTrackingCheck {
             }
         }
 
+        // ARKit's corrections between the first and the last frame (it
+        // also turns its world once while it starts up), with the rule and
+        // sizes the app warns at and the pipeline cuts at.
+        var corrections: [Correction] = []
+        var large: [TrackingCorrection] = []
+        if let traj = trajectory, traj.count >= 2,
+           let lo = frames.map({ $0.t }).min(),
+           let hi = frames.map({ $0.t }).max()
+        {
+            let t0 = traj[0].timestamp
+            for c in TrackingCorrectionDetector.corrections(in: traj)
+            where c.start > lo && c.start < hi {
+                let next = scanTimes.filter { $0.t >= c.start }
+                    .min { $0.t < $1.t }?.name ?? "end"
+                corrections.append(Correction(
+                    time: c.start - t0, shiftCm: c.shiftM * 100,
+                    yawDeg: c.yawDeg, large: c.isLarge,
+                    firstScanAfter: next))
+                if c.isLarge { large.append(c) }
+            }
+        }
+
         var parts: [String] = []
-        if !jumps.isEmpty {
-            let maxCm = Int((jumps.map(\.jumpCm).max() ?? 0).rounded())
-            var seen = Set<String>()
-            let scans = jumps.map(\.nearestScan)
-                .filter { seen.insert($0).inserted }
-            let list = scans.prefix(8).joined(separator: ", ")
-                + (scans.count > 8 ? ", …" : "")
-            parts.append("\(jumps.count) position jumps"
-                + " (up to \(maxCm) cm) near \(list)")
+        if let top = corrections.max(by: { $0.shiftCm < $1.shiftCm }) {
+            parts.append(String(
+                format: "ARKit corrected its position %ld times (largest"
+                    + " %.0f cm, %.1f°)",
+                corrections.count, top.shiftCm, abs(top.yawDeg)))
+        }
+        if !large.isEmpty {
+            // The session is cut at each large correction; the part with
+            // the most images goes on (relocalised_frames).
+            let starts = large.map(\.start).sorted()
+            var images = [Int](repeating: 0, count: starts.count + 1)
+            var scans = [[String]](repeating: [], count: starts.count + 1)
+            for f in frames {
+                let k = starts.filter { $0 <= f.t }.count
+                images[k] += f.images
+                scans[k].append(f.scan)
+            }
+            let keep = images.indices.max {
+                (images[$0], -$0) < (images[$1], -$1)
+            } ?? 0
+            // Scan counts, not images: the export's blur filters still
+            // leave images out, so image counts would not match the
+            // pipeline's log.
+            func range(_ k: Int) -> String {
+                let s = Set(scans[k]).sorted()
+                guard let a = s.first, let b = s.last else { return "" }
+                return (a == b ? a : "\(a)–\(b)") + " (\(s.count) scans)"
+            }
+            let cuts = corrections.filter(\.large).map {
+                String(format: "%.0f cm, %.1f° before %@",
+                       $0.shiftCm, abs($0.yawDeg), $0.firstScanAfter)
+            }
+            let left = images.indices
+                .filter { $0 != keep && images[$0] > 0 }
+                .map { range($0) }
+            // Built in steps: as one + chain the compiler gave up
+            // type-checking it (Xcode 16.2).
+            let kept: String = range(keep)
+            var text: String = "large: "
+            text += cuts.joined(separator: ", ")
+            text += ". Scans on either side of a large correction don't"
+            text += " line up; processing keeps \(kept) and leaves out "
+            text += left.joined(separator: ", ")
+            parts.append(text)
         }
         if !limited.isEmpty {
             let list = limited.prefix(8).map(\.scan)
@@ -3405,7 +3514,8 @@ enum ARKitTrackingCheck {
             ? "No ARKit position jumps found"
             : parts.joined(separator: "; ")
         return Result(
-            jumps: jumps, limitedScans: limited, summary: summary)
+            jumps: jumps, corrections: corrections, limitedScans: limited,
+            summary: summary)
     }
 
     /// Writes the result to <session>/arkit_check.json for the

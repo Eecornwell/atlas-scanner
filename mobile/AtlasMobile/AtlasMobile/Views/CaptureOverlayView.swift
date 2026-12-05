@@ -6,6 +6,7 @@ struct CaptureOverlayView: View {
     @State private var showFlash = false
     @State private var showCalibration = false
     @State private var showConnectionLog = false
+    @State private var showMiniMapSheet = false
     @ObservedObject private var livePreview = Insta360LivePreview.shared
 
     var body: some View {
@@ -78,6 +79,38 @@ struct CaptureOverlayView: View {
                                     holdSteady: sessionManager
                                         .x5HoldSteady
                                 )
+                            }
+                        }
+                    }
+
+                    // ── Next iPhone photo: blur and turn check ──
+                    if PhotoQualityBadge.isShown(
+                        turnRateDps: sessionManager.turnRateDps,
+                        wait: sessionManager.scanWait
+                    ) {
+                        PhotoQualityBadge(
+                            blurPx: sessionManager.blurPx,
+                            turnRateDps: sessionManager.turnRateDps,
+                            wait: sessionManager.scanWait,
+                            auto: sessionManager.isAutoCapturing
+                        )
+                    }
+
+                    // ── Large ARKit correction: stays until dismissed ──
+                    if let warning = sessionManager.trackingWarning {
+                        TrackingJumpBanner(
+                            text: warning,
+                            count: sessionManager.largeCorrectionCount
+                        ) {
+                            sessionManager.trackingWarning = nil
+                        }
+                    }
+
+                    // ── 360 guide: where to go and what to shoot ──
+                    if sessionManager.showPanoramaGuide {
+                        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+                            if let hint = sessionManager.panoramaHint() {
+                                PanoramaHintBanner(hint: hint)
                             }
                         }
                     }
@@ -262,8 +295,18 @@ struct CaptureOverlayView: View {
 
                 // Bottom: thumbnails + capture button + controls
                 HStack(alignment: .bottom) {
-                    // Thumbnails
-                    VStack(spacing: 6) {
+                    // Mini-map, its toggle, and the thumbnails. The column
+                    // is as wide as a thumbnail; the wider map overhangs to
+                    // the right, so it doesn't move the capture button.
+                    VStack(alignment: .leading, spacing: 6) {
+                        if sessionManager.showMiniMap {
+                            MiniMapPanel(sessionManager: sessionManager)
+                                .frame(width: 150, height: 150)
+                                .onTapGesture { showMiniMapSheet = true }
+                        }
+                        VisToggle(icon: "map", active: sessionManager.showMiniMap) {
+                            sessionManager.showMiniMap.toggle()
+                        }
                         if let thumb = sessionManager.lastCapturedThumbnail {
                             ThumbnailView(image: thumb, label: "iPhone")
                                 .id("iphone-\(sessionManager.thumbnailVersion)")
@@ -276,6 +319,11 @@ struct CaptureOverlayView: View {
                             && sessionManager.lastInstaERP == nil {
                             Color.clear.frame(width: 80, height: 80)
                         }
+                    }
+                    .frame(width: 80, alignment: .leading)
+                    .sheet(isPresented: $showMiniMapSheet) {
+                        MiniMapSheet(sessionManager: sessionManager)
+                            .presentationDetents([.medium, .large])
                     }
 
                     Spacer()
@@ -626,6 +674,38 @@ private struct TrackingStateBadge: View {
     }
 }
 
+/// Warning after ARKit made a large correction to its world
+/// (CaptureSessionManager.trackingCorrected).
+private struct TrackingJumpBanner: View {
+    let text: String
+    let count: Int
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.body)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(count > 1 ? "Tracking jump (\(count) this session)" : "Tracking jump")
+                    .font(.caption.weight(.bold))
+                Text(text)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Button(action: dismiss) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.title3)
+            }
+        }
+        .foregroundColor(.red)
+        .padding(10)
+        .background(Color.red.opacity(0.15))
+        .background(.ultraThinMaterial)
+        .cornerRadius(8)
+    }
+}
+
 private struct DiskSpaceBadge: View {
     let freeGB: Double
 
@@ -696,6 +776,88 @@ private struct X5MotionBadge: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(color.opacity(0.15))
+        .background(.ultraThinMaterial)
+        .cornerRadius(8)
+    }
+}
+
+/// The live check of the next iPhone photo (FrameQuality). Orange while a
+/// scan waits for a sharp photo (CaptureSessionManager.scanWait), red while
+/// the phone turns faster than FrameQuality.maxTurnRateDps. A blurry frame
+/// alone shows nothing: while walking, most frames are.
+private struct PhotoQualityBadge: View {
+    let blurPx: Double?
+    let turnRateDps: Double
+    let wait: FrameQuality.Problem?
+    /// Auto capture: the user is walking, so the advice is to slow down.
+    let auto: Bool
+
+    static func isShown(
+        turnRateDps: Double, wait: FrameQuality.Problem?
+    ) -> Bool {
+        wait != nil || turnRateDps > FrameQuality.maxTurnRateDps
+    }
+
+    private var label: String {
+        let blur = blurPx.map { String(format: " (%.0f px blur)", $0) } ?? ""
+        switch wait {
+        case .tracking:
+            return "Photo waits for tracking"
+        case .turning:
+            return "Turn slower for a sharp photo"
+        case .blur:
+            return (auto ? "Slow down" : "Hold still")
+                + " for a sharp photo" + blur
+        case nil:
+            return "Turn slower"
+        }
+    }
+
+    private var color: Color {
+        wait != nil ? .orange : .red
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: wait != nil
+                ? "hourglass" : "exclamationmark.triangle.fill")
+                .font(.caption2)
+            Text(label)
+                .font(.caption.weight(.bold))
+        }
+        .foregroundColor(color)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(color.opacity(0.15))
+        .background(.ultraThinMaterial)
+        .cornerRadius(8)
+    }
+}
+
+/// The 360 guide's directions (PanoramaGuide.hint) while the guide is on.
+/// The arrow points from where the phone looks to the next spot.
+private struct PanoramaHintBanner: View {
+    let hint: PanoramaHint
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: hint.arrowDegrees == nil ? "globe" : "arrow.up")
+                .font(.title3.weight(.bold))
+                .rotationEffect(.degrees(hint.arrowDegrees ?? 0))
+                .frame(width: 28, height: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(hint.instruction)
+                    .font(.caption.weight(.bold))
+                Text(hint.detail)
+                    .font(.caption2)
+                    .opacity(0.8)
+            }
+            Spacer(minLength: 0)
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(red: 0, green: 0.85, blue: 1).opacity(0.2))
         .background(.ultraThinMaterial)
         .cornerRadius(8)
     }
