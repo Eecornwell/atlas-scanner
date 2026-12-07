@@ -424,9 +424,6 @@ struct CaptureOverlayView: View {
                         VisToggle(icon: "square.3.layers.3d", active: sessionManager.showMesh) {
                             sessionManager.toggleMesh()
                         }
-                        VisToggle(icon: "circle.dotted", active: sessionManager.showPointCloud) {
-                            sessionManager.togglePointCloud()
-                        }
                         VisToggle(
                             icon: sessionManager.showDepthOverlay ? "xmark" : "camera.filters",
                             active: sessionManager.showDepthOverlay

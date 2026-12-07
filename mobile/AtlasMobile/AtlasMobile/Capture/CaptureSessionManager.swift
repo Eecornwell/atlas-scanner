@@ -20,7 +20,6 @@ final class CaptureSessionManager: ObservableObject {
     @Published var trackingState: ARCamera.TrackingState = .notAvailable
     @Published var showDepthOverlay = false
     @Published var showMesh = false
-    @Published var showPointCloud = false
     @Published var showCoverage = false
     @Published var showPanoramaGuide = false
     @Published var depthOverlayImage: UIImage?
@@ -1054,7 +1053,7 @@ final class CaptureSessionManager: ObservableObject {
         logMessage("STOP: task done")
     }
 
-    private static let buildTag = "12i"
+    private static let buildTag = "12l"
 
     func endSession() async {
         guard isSessionActive, !isEndingSession else { return }
@@ -1062,12 +1061,17 @@ final class CaptureSessionManager: ObservableObject {
         isReadyToCapture = false
         diskSpaceTimer?.invalidate()
         diskSpaceTimer = nil
+        // False for a session without a saved scan (ended before the first
+        // scan, or a calibration run from the home screen): it has nothing
+        // to export, so its folder is deleted and the export sheet stays
+        // closed.
+        var keepSession = true
 
         defer {
             teardownStage = "done"
             isEndingSession = false
             isSessionActive = false
-            showExportSheet = true
+            showExportSheet = keepSession
         }
 
         teardownStage = "1-stopAuto"
@@ -1080,9 +1084,13 @@ final class CaptureSessionManager: ObservableObject {
         arkitCapture.stop()
 
         let dir = sessionDirectory
+        // Scans are saved before captureScan returns, and stopAutoCapture
+        // has waited for the last one.
+        keepSession = dir.map { SessionDirectory.scanCount(of: $0) > 0 }
+            ?? false
 
         teardownStage = "3-downloading"
-        if let dir {
+        if let dir, keepSession {
             insta360Manager.saveClockOffsets(
                 to: dir, phase: "start"
             )
@@ -1119,16 +1127,26 @@ final class CaptureSessionManager: ObservableObject {
         connectedCamerasList = []
 
         teardownStage = "5-trajectory"
+        // Always: after finish() no LiDAR frame is written, so nothing
+        // re-creates a deleted folder.
         lidarFrameRecorder?.finish()
-        if let coverage = coverageMap {
-            appendToCaptureLog(coverage.summary())
+        if keepSession {
+            if let coverage = coverageMap {
+                appendToCaptureLog(coverage.summary())
+            }
+            if let lidar = lidarFrameRecorder {
+                appendToCaptureLog(lidar.summary())
+            }
+            await dataRecorder?.saveTrajectory(
+                trajectoryRecorder?.export()
+            )
+            // For the session list.
+            if let dir {
+                await Task.detached(priority: .utility) {
+                    _ = SessionDirectory.makeThumbnail(of: dir)
+                }.value
+            }
         }
-        if let lidar = lidarFrameRecorder {
-            appendToCaptureLog(lidar.summary())
-        }
-        await dataRecorder?.saveTrajectory(
-            trajectoryRecorder?.export()
-        )
 
         teardownStage = "6-export"
         lastInstaERP = nil
@@ -1147,6 +1165,16 @@ final class CaptureSessionManager: ObservableObject {
         showPanoramaGuide = false
         mapScans = []
         x5ShotStarts = [:]
+
+        guard keepSession else {
+            if let dir {
+                SessionDirectory.delete(dir)
+            }
+            // Also stops capture_log.txt lines going to the deleted folder.
+            sessionDirectory = nil
+            dataRecorder = nil
+            return
+        }
 
         let scans: [ScanExportData]
         let config = insta360Manager.cameraConfig
@@ -1172,10 +1200,6 @@ final class CaptureSessionManager: ObservableObject {
     func toggleMesh() {
         showMesh.toggle()
         arkitCapture.showMesh = showMesh
-    }
-
-    func togglePointCloud() {
-        showPointCloud.toggle()
     }
 
     func toggleCoverage() {

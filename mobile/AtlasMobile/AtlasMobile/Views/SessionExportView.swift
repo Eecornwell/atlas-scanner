@@ -15,6 +15,8 @@ struct SessionExportView: View {
     @State private var isComplete = false
     @State private var isZipping = false
     @State private var shareItem: ShareableURL?
+    /// The session's name (SessionDirectory.name), saved as it's typed.
+    @State private var sessionName = ""
     @State private var rigCalResult: RigCalibrator.Result?
     @State private var arkitCheck: ARKitTrackingCheck.Result?
     /// Rig calibration on the phone before a COLMAP export. Off by
@@ -29,11 +31,26 @@ struct SessionExportView: View {
     var body: some View {
         NavigationStack {
             Form {
-                // Mode picker
-                Section("Export Mode") {
-                    ForEach(ExportMode.allCases) { mode in
-                        ModeRow(mode: mode, isSelected: selectedMode == mode) {
-                            selectedMode = mode
+                // In a Group: a builder block takes at most 10 views on
+                // older SDKs, and the Form has 11 sections.
+                Group {
+                    // Name, shown in the session list and the share
+                    // zip's name
+                    Section("Session") {
+                        TextField("Name, e.g. Kitchen", text: $sessionName)
+                            .textInputAutocapitalization(.words)
+                            .submitLabel(.done)
+                        Text(sessionDirectory.lastPathComponent)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+
+                    // Mode picker
+                    Section("Export Mode") {
+                        ForEach(ExportMode.allCases) { mode in
+                            ModeRow(mode: mode, isSelected: selectedMode == mode) {
+                                selectedMode = mode
+                            }
                         }
                     }
                 }
@@ -191,6 +208,16 @@ struct SessionExportView: View {
             .onAppear {
                 lastTrace = ExportTrace.unfinished(
                     sessionDirectory: sessionDirectory)
+                sessionName = SessionDirectory.name(of: sessionDirectory)
+                    ?? ""
+                // Zips of earlier shares (this screen opens after every
+                // session).
+                Task.detached(priority: .utility) {
+                    SessionDirectory.removeShareZips()
+                }
+            }
+            .onChange(of: sessionName) { _, name in
+                SessionDirectory.setName(name, of: sessionDirectory)
             }
             .onChange(of: multiCameraExport) { _ in
                 isComplete = false
@@ -278,9 +305,12 @@ struct SessionExportView: View {
         isZipping = true
         let dir = sessionDirectory
         let url = await Task.detached(priority: .userInitiated) {
-            let zipURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("\(dir.lastPathComponent).zip")
-            try? FileManager.default.removeItem(at: zipURL)
+            // One zip per session in the temp folder: drop earlier ones,
+            // also those under a name the session had before.
+            for old in SessionDirectory.zips(of: dir) {
+                try? FileManager.default.removeItem(at: old)
+            }
+            let zipURL = SessionDirectory.shareZipURL(for: dir)
             let ok = ZipWriter.write(sourceDir: dir, to: zipURL)
             print("[Share] zip \(ok ? "OK" : "FAILED")"
                 + " → \(zipURL.lastPathComponent)")

@@ -129,7 +129,8 @@ enum ColorProfileCalibrator {
         )
     }
 
-    /// Applies the color profile to an image (corrects Insta360 toward iPhone colors).
+    /// Applies the color profile to an image (corrects Insta360 toward
+    /// iPhone colors). The result has the image's size and orientation.
     static func apply(
         _ profile: ColorProfile, to image: UIImage
     ) -> UIImage {
@@ -142,8 +143,10 @@ enum ColorProfileCalibrator {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return image }
-        ctx.translateBy(x: 0, y: CGFloat(h))
-        ctx.scaleBy(x: 1, y: -1)
+        // Drawn without flipping the context: the pixels are read back
+        // with makeImage() below, so a flip here turned the result upside
+        // down (the calibration's color preview, and the panorama Feature
+        // Refine matched against).
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
 
         for i in stride(from: 0, to: pixels.count, by: 4) {
@@ -168,7 +171,9 @@ enum ColorProfileCalibrator {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ), let result = outCtx.makeImage() else { return image }
-        return UIImage(cgImage: result)
+        return UIImage(
+            cgImage: result, scale: image.scale,
+            orientation: image.imageOrientation)
     }
 
     static func applyInPlace(

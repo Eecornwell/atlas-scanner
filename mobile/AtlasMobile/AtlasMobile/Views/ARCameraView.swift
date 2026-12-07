@@ -5,7 +5,6 @@ import SceneKit
 struct ARCameraView: UIViewRepresentable {
     let session: ARSession
     var showMesh: Bool
-    var showPointCloud: Bool
     /// LiDAR coverage of the session, drawn as dots when showCoverage is on.
     let coverage: CoverageMap?
     var showCoverage: Bool
@@ -34,12 +33,6 @@ struct ARCameraView: UIViewRepresentable {
         coord.showMesh = showMesh
         coord.coverageNode.isHidden = !showCoverage
         coord.guideNode.isHidden = !showGuide
-
-        if showPointCloud {
-            uiView.debugOptions.insert(.showFeaturePoints)
-        } else {
-            uiView.debugOptions.remove(.showFeaturePoints)
-        }
 
         uiView.scene.rootNode.enumerateChildNodes { node, _ in
             if node.name == "mesh" {

@@ -1,0 +1,33 @@
+{
+  "reference": "before",
+  "output": "D:/atlas_work/bathroom-series",
+  "sessions": [
+    {
+      "name": "before",
+      "splat": "D:/atlas_work/bathroom/before.ply",
+      "cloud": "D:/atlas_work/bathroom/export_before/sparse.ply",
+      "transforms": "D:/atlas_work/bathroom/export_before/transforms.json"
+    },
+    {
+      "name": "demo",
+      "splat": "D:/atlas_work/bathroom/demo.ply",
+      "cloud": "D:/atlas_work/bathroom/export_demo/sparse.ply",
+      "transforms": "D:/atlas_work/bathroom/export_demo/transforms.json"
+    },
+    {
+      "name": "after",
+      "splat": "D:/atlas_work/bathroom/after.ply",
+      "colmap": "D:/atlas_work/bathroom/bathroom-after-x5-v2-dnsplatter.zip"
+    }
+  ],
+  "options": {
+    "scale": true,
+    "scale_range": [0.9, 1.1],
+    "upright": true,
+    "crop_margin": 1.0,
+    "compress": true,
+    "renders": true,
+    "sequence_prefix": "frame_",
+    "gsaf_frames": {"hold": 6, "dissolve": 6, "out": "D:/atlas_work/bathroom-series/gsaf_frames"}
+  }
+}

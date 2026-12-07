@@ -587,10 +587,6 @@ struct CalibrationView: View {
                 .padding(.top, 4)
             }
         }
-
-        Text("Build: 2026-10-31f")
-            .font(.system(.caption2, design: .monospaced))
-            .foregroundColor(.secondary.opacity(0.5))
     }
 
     // MARK: - Computed

@@ -81,6 +81,15 @@ struct AtlasMobileApp: App {
         ])
         INSCameraSDKLogger.shared().logLevel = INSCameraSDKLogLevel.debug
         INSCameraSDKLogger.shared().logDelegate = SDKLogForwarder.shared
+        // Before any session is listed: sessions from before build 12l move
+        // from Documents/atlas_sessions to Documents, where USB file
+        // sharing shows each one. Renames only, so it's quick.
+        SessionDirectory.moveSessionsToDocuments()
+        // Share zips left from earlier shares, each a full copy of its
+        // session.
+        DispatchQueue.global(qos: .utility).async {
+            _ = SessionDirectory.removeShareZips()
+        }
     }
 
     var body: some Scene {
