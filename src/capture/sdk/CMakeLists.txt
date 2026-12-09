@@ -43,13 +43,19 @@ set_target_properties(livox_time_sync PROPERTIES
 # Stitch-only binary (no camera needed, for post-processing .insp files)
 # MediaSDK 3.x: header is ins_stitcher.h (was stitcher/stitcher.h), namespace is ins (was ins_media)
 find_package(OpenCV QUIET)
+# Stitch-only binary (no camera needed, for post-processing .insp files)
+# MediaSDK 3.x: header is ins_stitcher.h (was stitcher/stitcher.h), namespace is ins (was ins_media)
+# IMPORTANT: Use SDK's bundled opencv_world (not system OpenCV) to avoid protobuf conflict.
+# System OpenCV links to libprotobuf.so.23 which conflicts with protobuf statically linked in MediaSDK.
+set(MEDIA_SDK_DIR "/opt/MediaSDK-3.2.0-linux")
 add_executable(insta360_stitch stitch.cpp)
-target_include_directories(insta360_stitch PRIVATE /usr/include ${OpenCV_INCLUDE_DIRS})
-target_link_directories(insta360_stitch PRIVATE /usr/lib)
-target_link_libraries(insta360_stitch PRIVATE MediaSDK ${OpenCV_LIBS})
+# Use system OpenCV headers (compatible) but link to SDK's opencv_world (no protobuf dependency)
+target_include_directories(insta360_stitch PRIVATE ${MEDIA_SDK_DIR}/include /usr/include/opencv4)
+target_link_directories(insta360_stitch PRIVATE ${MEDIA_SDK_DIR}/lib)
+target_link_libraries(insta360_stitch PRIVATE MediaSDK opencv_world)
 set_target_properties(insta360_stitch PROPERTIES
-    BUILD_RPATH "/usr/lib"
-    INSTALL_RPATH "/usr/lib"
+    BUILD_RPATH "${MEDIA_SDK_DIR}/lib"
+    INSTALL_RPATH "${MEDIA_SDK_DIR}/lib"
 )
 
 # Multi-camera capture daemon (supports 1-3 cameras with alternating shutter)

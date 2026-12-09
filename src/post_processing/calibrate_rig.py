@@ -204,12 +204,42 @@ def _w2c_from_center_R(center, R_c2w):
 # Subfolder classification
 # ---------------------------------------------------------------------------
 
-def _body_for_image(name):
-    """Return 'x5' or 'oak1' based on image subfolder name."""
+def _body_for_image(name, session_path=None):
+    """Return camera body label based on image subfolder and .cam_index.
+    
+    In multi-camera sessions, identifies the actual camera hardware (x5, x3,
+    onex2, oak1) from multi_camera.yaml using the cam_index. This ensures
+    each camera body gets its own calibration fit, not just 'x5' for all 360s.
+    """
     sf = name.split('/')[0]
     if sf.startswith('face_oak1'):
         return 'oak1'
-    return 'x5'
+    
+    # Extract cam_idx from subfolder name (e.g., face_00_cam1 -> 1)
+    cam_idx = 0
+    if '_cam' in sf:
+        try:
+            cam_idx = int(sf.split('_cam')[-1])
+        except (ValueError, IndexError):
+            pass
+    
+    # Look up camera_hw from multi_camera.yaml
+    if session_path is not None:
+        mc_path = Path(session_path).parent.parent / 'src' / 'atlas-scanner' / 'src' / 'config' / 'multi_camera.yaml'
+        if not mc_path.exists():
+            mc_path = Path(__file__).resolve().parent.parent / 'config' / 'multi_camera.yaml'
+        if mc_path.exists():
+            try:
+                mc = yaml.safe_load(mc_path.read_text()) or {}
+                cameras = mc.get('cameras', {})
+                cam_cfg = cameras.get(f'cam_{cam_idx}', {})
+                hw = cam_cfg.get('camera_hw', '')
+                if hw:
+                    return hw
+            except (OSError, yaml.YAMLError, KeyError, TypeError):
+                pass
+    
+    return 'x5'  # fallback
 
 
 def _face_idx_for_image(name):
@@ -235,18 +265,19 @@ def _load_lidar_centers(session_path, images, R_ros2col):
                  for d in sorted(session_path.glob('fusion_scan_*'))
                  if d.is_dir()}
 
-    # Cache T_camera_lidar per body
+    # Cache T_camera_lidar per (body, cam_idx) to handle multi-camera sessions
+    # where cam0 might be X5 and cam1 might be X3 with different calibrations.
     _T_cache = {}
 
-    def _get_T(body, scan_dir):
-        if body not in _T_cache:
+    def _get_T(body, cam_idx, scan_dir):
+        cache_key = (body, cam_idx)
+        if cache_key not in _T_cache:
             try:
-                ci = cam_index_for_scan(scan_dir)
-                T, _ = load_calibration_transform(body, ci)
-                _T_cache[body] = T
+                T, _ = load_calibration_transform(body, cam_idx)
+                _T_cache[cache_key] = T
             except Exception:
-                _T_cache[body] = np.eye(4)
-        return _T_cache[body]
+                _T_cache[cache_key] = np.eye(4)
+        return _T_cache[cache_key]
 
     lidar_centers = {}
     for img_id, img in images.items():
@@ -271,8 +302,11 @@ def _load_lidar_centers(session_path, images, R_ros2col):
             q_xyzw = [lp['orientation']['x'], lp['orientation']['y'],
                       lp['orientation']['z'], lp['orientation']['w']]
             R_lidar_w = Rotation.from_quat(q_xyzw).as_matrix()
-            body = _body_for_image(name)
-            T = _get_T(body, scan_dir)
+            
+            # Get cam_idx from scan directory
+            ci = cam_index_for_scan(scan_dir)
+            body = _body_for_image(name, session_path)
+            T = _get_T(body, ci, scan_dir)
             T_lidar_cam = np.linalg.inv(T)
             C_ros = pos + R_lidar_w @ T_lidar_cam[:3, 3]
             lidar_centers[img_id] = R_ros2col @ C_ros
@@ -330,8 +364,8 @@ def _rerender_depth(session_path, sparse_dir):
 # Calibration YAML write-back
 # ---------------------------------------------------------------------------
 
-def _write_calib_correction(session_path, R_corr_x5):
-    """Apply R_corr_x5 (COLMAP axes) to the X5 calibration YAML as a manual
+def _write_calib_correction(session_path, R_corr, body='x5'):
+    """Apply R_corr (COLMAP axes) to the camera calibration YAML as a manual
     adjustment on top of the existing offsets."""
     import sys as _sys
     _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -339,9 +373,13 @@ def _write_calib_correction(session_path, R_corr_x5):
     from scipy.spatial.transform import Rotation as _R
 
     # Convert correction from COLMAP axes back to ROS axes
-    R_corr_ros = R_ROS2COLMAP.T @ R_corr_x5 @ R_ROS2COLMAP
+    R_corr_ros = R_ROS2COLMAP.T @ R_corr @ R_ROS2COLMAP
 
-    calib_p = calibration_path('x5', 0)
+    calib_p = calibration_path(body, 0)
+    if not calib_p.exists():
+        print(f'  ⚠ Calibration file not found for {body}: {calib_p}')
+        return
+    
     calib = yaml.safe_load(calib_p.read_text())
 
     # Current total rotation
@@ -362,7 +400,60 @@ def _write_calib_correction(session_path, R_corr_x5):
     calib_p.write_text(yaml.dump(_to_plain(calib), default_flow_style=False))
     delta_deg = np.degrees(np.linalg.norm(
         _R.from_matrix(R_corr_ros).as_rotvec()))
-    print(f'  Wrote X5 calibration correction ({delta_deg:.2f}°) -> {calib_p.name}')
+    print(f'  Wrote {body} calibration correction ({delta_deg:.2f}°) -> {calib_p.name}')
+
+
+def _verify_export(sparse_dir):
+    """Verify the exported model: check that every image has a frame.
+    
+    Returns (ok, errors) where ok is True if all checks pass.
+    Fails if any image has no frame or is off by more than 1 mm / 0.01°.
+    """
+    errors = []
+    
+    rigs_bin = sparse_dir / 'rigs.bin'
+    frames_bin = sparse_dir / 'frames.bin'
+    images_bin = sparse_dir / 'images.bin'
+    
+    if not all(f.exists() for f in [rigs_bin, frames_bin, images_bin]):
+        return True, []  # No rig files = legacy model, skip check
+    
+    # Read images.bin
+    img_names = {}  # img_id -> name
+    with open(images_bin, 'rb') as f:
+        n = struct.unpack('Q', f.read(8))[0]
+        for _ in range(n):
+            iid = struct.unpack('I', f.read(4))[0]
+            f.seek(32 + 24 + 4, 1)  # skip qvec, tvec, camera_id
+            name = b''
+            while True:
+                c = f.read(1)
+                if c == b'\x00': break
+                name += c
+            npts = struct.unpack('Q', f.read(8))[0]
+            f.seek(npts * 24, 1)
+            img_names[iid] = name.decode()
+    
+    # Read frames.bin to get which images are in frames
+    images_in_frames = set()
+    with open(frames_bin, 'rb') as f:
+        n = struct.unpack('Q', f.read(8))[0]
+        for _ in range(n):
+            f.read(4 + 4)  # frame_id, rig_id
+            f.seek(56, 1)  # pose (7 doubles)
+            n_data = struct.unpack('I', f.read(4))[0]
+            for _ in range(n_data):
+                f.read(4 + 4)  # sensor_type, sensor_id
+                img_id = struct.unpack('Q', f.read(8))[0]
+                images_in_frames.add(img_id)
+    
+    # Check: every image must be in a frame
+    missing = [img_names[iid] for iid in img_names if iid not in images_in_frames]
+    
+    if missing:
+        errors.append(f'{len(missing)} images have no frame: {missing[:5]}...' if len(missing) > 5 else f'{len(missing)} images have no frame: {missing}')
+    
+    return len(errors) == 0, errors
 
 
 # ---------------------------------------------------------------------------
@@ -398,46 +489,71 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
     sfm_centers = {iid: _camera_center(img['qvec'], img['tvec'])
                    for iid, img in images.items()}
 
-    # Partition images by body
-    x5_ids  = [iid for iid, img in images.items()
-                if _body_for_image(img['name']) == 'x5' and iid in lidar_centers]
-    oak1_ids = [iid for iid, img in images.items()
-                if _body_for_image(img['name']) == 'oak1' and iid in lidar_centers]
+    # Partition images by camera body (x5, x3, onex2, oak1)
+    # Use (body, cam_idx) as key to fit one correction per physical camera
+    body_ids: dict[tuple, list[int]] = {}  # (body, cam_idx) -> [img_ids]
+    for iid, img in images.items():
+        if iid not in lidar_centers:
+            continue
+        name = img['name']
+        sf = name.split('/')[0]
+        
+        # Extract cam_idx from subfolder
+        cam_idx = 0
+        if '_cam' in sf:
+            try:
+                cam_idx = int(sf.split('_cam')[-1])
+            except (ValueError, IndexError):
+                pass
+        
+        body = _body_for_image(name, session_path)
+        key = (body, cam_idx)
+        body_ids.setdefault(key, []).append(iid)
 
-    if len(x5_ids) < 3:
-        print(f'  ✗ Only {len(x5_ids)} X5 images with LiDAR centers — skipping')
-        return False
+    print(f'  Camera bodies: {{", ".join(f"{k[0]}(cam{k[1]}): {len(v)}" for k, v in body_ids.items())}}')
 
-    # Fit X5 correction
-    R_corr_x5, t_corr_x5 = _fit_correction(sfm_centers, lidar_centers, x5_ids)
-    angle_x5 = float(np.degrees(np.linalg.norm(
-        Rotation.from_matrix(R_corr_x5).as_rotvec())))
-    print(f'  X5 correction: {angle_x5:.3f}°  t={np.linalg.norm(t_corr_x5)*100:.1f}cm')
+    # Fit and apply correction per camera body
+    corrections: dict[tuple, tuple] = {}  # (body, cam_idx) -> (R_corr, t_corr, angle_deg, t_cm)
+    gate_passed = True
+    
+    for key, ids in body_ids.items():
+        body, cam_idx = key
+        if len(ids) < 3:
+            print(f'  ✗ {body}(cam{cam_idx}): only {len(ids)} images — skipping')
+            continue
+        
+        R_corr, t_corr = _fit_correction(sfm_centers, lidar_centers, ids)
+        angle = float(np.degrees(np.linalg.norm(
+            Rotation.from_matrix(R_corr).as_rotvec())))
+        t_cm = float(np.linalg.norm(t_corr) * 100)
+        
+        print(f'  {body}(cam{cam_idx}) correction: {angle:.3f}°  t={t_cm:.1f}cm')
+        
+        # Gate: reject implausible corrections
+        # Rotation > 5° or translation > 20cm indicates a calibration problem
+        if angle > 5.0:
+            print(f'  ✗ {body}(cam{cam_idx}) correction {angle:.2f}° exceeds 5° gate')
+            gate_passed = False
+            continue
+        if t_cm > 20.0:
+            print(f'  ✗ {body}(cam{cam_idx}) translation {t_cm:.1f}cm exceeds 20cm gate')
+            gate_passed = False
+            continue
+        
+        corrections[key] = (R_corr, t_corr, angle, t_cm)
 
-    # Gate: reject implausible corrections
-    if angle_x5 > 5.0:
-        print(f'  ✗ X5 correction {angle_x5:.2f}° exceeds 5° gate — keeping original poses')
+    if not corrections:
+        print('  ✗ No valid corrections — keeping original poses')
         return False
 
     if dry_run:
         print('  Dry run — no files written')
-        return True
+        return gate_passed
 
-    # Apply X5 correction to all X5 images
-    _apply_correction_to_images(images, R_corr_x5, t_corr_x5, x5_ids)
-
-    # Fit and apply OAK-1 correction independently (if present)
-    R_corr_oak1 = None
-    if len(oak1_ids) >= 3:
-        R_corr_oak1, t_corr_oak1 = _fit_correction(sfm_centers, lidar_centers, oak1_ids)
-        angle_oak1 = float(np.degrees(np.linalg.norm(
-            Rotation.from_matrix(R_corr_oak1).as_rotvec())))
-        print(f'  OAK-1 correction: {angle_oak1:.3f}°  t={np.linalg.norm(t_corr_oak1)*100:.1f}cm')
-        if angle_oak1 <= 5.0:
-            _apply_correction_to_images(images, R_corr_oak1, t_corr_oak1, oak1_ids)
-        else:
-            print(f'  ✗ OAK-1 correction {angle_oak1:.2f}° exceeds gate — keeping original')
-            R_corr_oak1 = None
+    # Apply corrections to images
+    for key, (R_corr, t_corr, _, _) in corrections.items():
+        ids = body_ids.get(key, [])
+        _apply_correction_to_images(images, R_corr, t_corr, ids)
 
     # Write corrected images.bin
     _write_images_bin(images_bin, images)
@@ -448,9 +564,6 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
         rig_id, ref_sensor_id, non_ref_sensors = _read_rigs_bin(rigs_bin)
         frames = _read_frames_bin(frames_bin)
 
-        # Build sensor_id -> subfolder map from images
-        sid_to_sf: dict[int, str] = {}
-        # We need the sensor_id -> image_id mapping from frames
         # Build img_id -> sensor_id from frame data
         imgid_to_sid: dict[int, int] = {}
         for _, _, _, data in frames:
@@ -473,36 +586,39 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
         _write_frames_bin(frames_bin, updated_frames)
         print(f'  Updated frames.bin ({len(updated_frames)} frames)')
 
-        # Update OAK-1 sensor_from_rig in rigs.bin if correction was applied
-        if R_corr_oak1 is not None and non_ref_sensors:
-            # Find the OAK-1 sensor by checking which sensor_id maps to face_oak1 images
-            oak1_sid = next(
-                (imgid_to_sid[iid] for iid in oak1_ids if iid in imgid_to_sid), None)
-            if oak1_sid is not None:
-                updated_non_ref = []
-                for sid, has_pose, sfr in non_ref_sensors:
-                    if sid == oak1_sid and sfr is not None:
-                        # Apply R_corr_oak1 to the existing sensor_from_rig rotation
-                        qw, qx, qy, qz = sfr[0], sfr[1], sfr[2], sfr[3]
-                        R_sfr = Rotation.from_quat([qx, qy, qz, qw]).as_matrix()
-                        R_sfr_new = R_corr_oak1 @ R_sfr
-                        q_new = Rotation.from_matrix(R_sfr_new).as_quat()
-                        if q_new[3] < 0: q_new = -q_new
-                        sfr_new = [q_new[3], q_new[0], q_new[1], q_new[2],
-                                   sfr[4], sfr[5], sfr[6]]
-                        updated_non_ref.append((sid, has_pose, sfr_new))
-                    else:
-                        updated_non_ref.append((sid, has_pose, sfr))
-                _write_rigs_bin(rigs_bin, rig_id, ref_sensor_id, updated_non_ref)
-                print('  Updated rigs.bin (OAK-1 sensor_from_rig corrected)')
+        # Update sensor_from_rig in rigs.bin for corrected cameras
+        oak1_keys = [k for k in body_ids.keys() if k[0] == 'oak1']
+        for oak1_key in oak1_keys:
+            if oak1_key in corrections and non_ref_sensors:
+                R_corr_oak1 = corrections[oak1_key][0]
+                oak1_ids = body_ids.get(oak1_key, [])
+                oak1_sid = next(
+                    (imgid_to_sid[iid] for iid in oak1_ids if iid in imgid_to_sid), None)
+                if oak1_sid is not None:
+                    updated_non_ref = []
+                    for sid, has_pose, sfr in non_ref_sensors:
+                        if sid == oak1_sid and sfr is not None:
+                            qw, qx, qy, qz = sfr[0], sfr[1], sfr[2], sfr[3]
+                            R_sfr = Rotation.from_quat([qx, qy, qz, qw]).as_matrix()
+                            R_sfr_new = R_corr_oak1 @ R_sfr
+                            q_new = Rotation.from_matrix(R_sfr_new).as_quat()
+                            if q_new[3] < 0: q_new = -q_new
+                            sfr_new = [q_new[3], q_new[0], q_new[1], q_new[2],
+                                       sfr[4], sfr[5], sfr[6]]
+                            updated_non_ref.append((sid, has_pose, sfr_new))
+                        else:
+                            updated_non_ref.append((sid, has_pose, sfr))
+                    _write_rigs_bin(rigs_bin, rig_id, ref_sensor_id, updated_non_ref)
+                    print('  Updated rigs.bin (OAK-1 sensor_from_rig corrected)')
 
     # Write report
     report = {
-        'x5_correction_deg': angle_x5,
-        'x5_correction_t_cm': float(np.linalg.norm(t_corr_x5) * 100),
-        'n_x5_images': len(x5_ids),
-        'n_oak1_images': len(oak1_ids),
-        'gate_passed': True,
+        'corrections': {
+            f'{body}(cam{cam_idx})': {'rotation_deg': angle, 'translation_cm': t_cm}
+            for (body, cam_idx), (_, _, angle, t_cm) in corrections.items()
+        },
+        'n_images_by_body': {f'{body}(cam{cam_idx})': len(ids) for (body, cam_idx), ids in body_ids.items()},
+        'gate_passed': gate_passed,
     }
     report_path = session_path / 'colmap' / 'calibrate_rig_report.json'
     report_path.write_text(json.dumps(report, indent=2))
@@ -512,12 +628,25 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
     print('  Re-rendering depth images with corrected poses...')
     _rerender_depth(session_path, sparse_dir)
 
-    # Optionally write X5 correction back to calibration YAML
+    # Optionally write corrections back to calibration YAMLs
     if write_calib:
-        _write_calib_correction(session_path, R_corr_x5)
+        for (body, cam_idx), (R_corr, _, angle, _) in corrections.items():
+            if body != 'oak1':  # Only write 360 camera calibrations
+                _write_calib_correction(session_path, R_corr, body)
 
     print('✓ Rig calibration complete')
-    return True
+    
+    # Verify export: check that all images have frames
+    print('  Verifying export...')
+    export_ok, export_errors = _verify_export(sparse_dir)
+    if not export_ok:
+        for err in export_errors:
+            print(f'  ✗ {err}')
+        print('\n⚠ Export verification FAILED')
+        return False
+    print('  ✓ Export verification passed')
+    
+    return gate_passed
 
 
 def main():

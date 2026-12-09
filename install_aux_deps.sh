@@ -172,3 +172,33 @@ fi
 echo ""
 echo "Note: You may want to add the following to your ~/.bashrc:"
 echo "export LD_LIBRARY_PATH=$HOME/atlas_ws/install/direct_visual_lidar_calibration/lib:$HOME/atlas_ws/gtsam/build/lib:$HOME/atlas_ws/ceres-solver/build/lib:$HOME/atlas_ws/iridescence/build/lib:\$LD_LIBRARY_PATH"
+
+# ── Install ATLAS desktop launcher ─────────────────────────────────────────
+echo ""
+echo "Installing ATLAS desktop launcher..."
+DESKTOP_FILE="$HOME/.local/share/applications/atlas.desktop"
+mkdir -p "$HOME/.local/share/applications"
+cat > "$DESKTOP_FILE" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Name=ATLAS
+Comment=Automated Terrestrial LiDAR Acquisition System
+Exec=/home/orion/atlas_ws/src/atlas-scanner/src/run_gui.sh
+Icon=/home/orion/atlas_ws/src/atlas-scanner/assets/media/atlas_icon_256.png
+Terminal=false
+Type=Application
+Categories=Utility;Science;
+EOF
+# Replace /home/orion with actual home path
+sed -i "s|/home/orion|$HOME|g" "$DESKTOP_FILE"
+chmod +x "$DESKTOP_FILE"
+chmod +x "$HOME/atlas_ws/src/atlas-scanner/src/run_gui.sh"
+update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+
+# Also copy to Desktop for easy access
+if [ -d "$HOME/Desktop" ]; then
+  cp "$DESKTOP_FILE" "$HOME/Desktop/ATLAS.desktop"
+  chmod +x "$HOME/Desktop/ATLAS.desktop"
+  gio set "$HOME/Desktop/ATLAS.desktop" metadata::trusted true 2>/dev/null || true
+fi
+echo "  ✓ ATLAS launcher installed (search 'ATLAS' in applications menu)"
