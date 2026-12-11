@@ -240,6 +240,15 @@ private struct CameraFormView: View {
     @State private var yawDeg: Double
     @State private var useMetric = true
 
+    /// The saved entry being edited; nil when adding a camera.
+    private let existing: CameraConfig?
+    /// Its rig calibration results (RigCalibrationHistory).
+    @State private var history: RigCalibrationHistory.Estimate?
+    @State private var historyKey: String?
+    @State private var historyNote: String?
+    @State private var confirmUpdate = false
+    @State private var confirmClear = false
+
     private let inchesToM = 0.0254
 
     init(title: String, buttonLabel: String,
@@ -249,6 +258,7 @@ private struct CameraFormView: View {
         self.title = title
         self.buttonLabel = buttonLabel
         self.onSave = onSave
+        self.existing = existing
         _id = State(initialValue: existing?.id ?? defaultId)
         _model = State(initialValue: existing?.model ?? "X5")
         _serial = State(initialValue: existing?.serial ?? "")
@@ -327,6 +337,164 @@ private struct CameraFormView: View {
         }
     }
 
+    // MARK: - Calibration history
+
+    private static let noHistoryNote =
+        "No results yet. Each session exported with \u{201C}Calibrate rig"
+        + " before export\u{201D} on and calibrated is saved here."
+
+    private static let clearNote =
+        "Removes this camera's stored results. Do this after remounting"
+        + " the 360 camera."
+
+    private static var heldAsideNote: String {
+        String(format: "The newest result is more than %.1f° from the"
+            + " average and is left out until another session agrees"
+            + " with it.", RigCalibrationHistory.resetDeg)
+    }
+
+    /// The values in the fields, as Camera Settings stores them.
+    private var fieldValues: RigidTransform {
+        RigidTransform(
+            roll: rollDeg, pitch: pitchDeg, yaw: yawDeg,
+            x: forwardM, y: leftM, z: upM)
+    }
+
+    private var historySection: some View {
+        Section {
+            if let h = history {
+                Text(historySummary(h))
+                    .font(.caption)
+                Text(historyDifference(h))
+                    .font(.caption)
+                if h.heldAside > 0 {
+                    Text(Self.heldAsideNote)
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                }
+                Button {
+                    confirmUpdate = true
+                } label: {
+                    Label("Update Mount Position", systemImage: "scope")
+                }
+                .alert("Update Mount Position?",
+                       isPresented: $confirmUpdate) {
+                    if h.centre != nil {
+                        Button("Rotation and Position") {
+                            fillFromHistory(withCentre: true)
+                        }
+                    }
+                    Button("Rotation Only") {
+                        fillFromHistory(withCentre: false)
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text(updateMessage(h))
+                }
+                Button(role: .destructive) {
+                    confirmClear = true
+                } label: {
+                    Label("Clear History", systemImage: "trash")
+                }
+                .alert("Clear Calibration History?",
+                       isPresented: $confirmClear) {
+                    Button("Clear", role: .destructive) { clearHistory() }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text(Self.clearNote)
+                }
+            } else {
+                Text(Self.noHistoryNote)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            if let note = historyNote {
+                Text(note)
+                    .font(.caption)
+                    .foregroundColor(.green)
+            }
+        } header: {
+            Text("Calibration History")
+        }
+    }
+
+    private func resultCount(_ n: Int) -> String {
+        n == 1 ? "1 result" : "\(n) results"
+    }
+
+    private func historySummary(
+        _ h: RigCalibrationHistory.Estimate
+    ) -> String {
+        var s = resultCount(h.used.count) + " averaged, "
+        s += RigCalibrationHistory.dayRange(h.first, h.last)
+        if h.stored > h.used.count { s += " (\(h.stored) stored)" }
+        s += String(format: "; spread %.2f°", h.spreadDeg)
+        if h.centreCount > 0 {
+            s += "; centre from " + resultCount(h.centreCount)
+        } else {
+            s += "; no centre measured"
+        }
+        return s
+    }
+
+    private func historyDifference(
+        _ h: RigCalibrationHistory.Estimate
+    ) -> String {
+        let d = h.difference(from: fieldValues)
+        var s = String(format: "Average vs the values above: %.2f°", d.deg)
+        if let cm = d.cm { s += String(format: ", centre %.1f cm", cm) }
+        return s
+    }
+
+    private func updateMessage(
+        _ h: RigCalibrationHistory.Estimate
+    ) -> String {
+        let d = h.difference(from: fieldValues)
+        var s = "Fills the fields above with the average of "
+        s += resultCount(h.used.count)
+        s += String(format: " (%.2f° from the current values", d.deg)
+        if let cm = d.cm { s += String(format: ", centre %.1f cm", cm) }
+        s += "). Rotation Only keeps the 360 camera's centre where it is,"
+        s += " so the position fields can change slightly too."
+        s += " Tap Save to keep the new values."
+        return s
+    }
+
+    private func fillFromHistory(withCentre: Bool) {
+        guard let h = history else { return }
+        let v = h.mountPosition(
+            keeping: fieldValues, withCentre: withCentre)
+        forwardM = v.x
+        leftM = v.y
+        upM = v.z
+        rollDeg = v.roll
+        pitchDeg = v.pitch
+        yawDeg = v.yaw
+        historyNote = "Filled from the average. Tap Save to keep"
+            + " these values."
+    }
+
+    private func clearHistory() {
+        guard let key = historyKey else { return }
+        RigCalibrationHistory.clear(cameraKey: key)
+        reloadHistory()
+        historyNote = "History cleared."
+    }
+
+    private func reloadHistory() {
+        guard let cam = existing else { return }
+        let entries = RigCalibrationHistory.load()
+        let key = RigCalibrationHistory.cameraKey(
+            forSettings: cam, in: entries)
+        historyKey = key
+        if let key {
+            history = RigCalibrationHistory.estimate(
+                entries.filter { $0.cameraKey == key })
+        } else {
+            history = nil
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -338,7 +506,11 @@ private struct CameraFormView: View {
                 referenceNote
                 positionSection
                 rotationSection
+                if existing != nil {
+                    historySection
+                }
             }
+            .onAppear { reloadHistory() }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -355,9 +527,12 @@ private struct CameraFormView: View {
                                 roll: rollDeg, pitch: pitchDeg, yaw: yawDeg,
                                 x: forwardM, y: leftM, z: upM
                             ),
-                            mask: nil,
-                            faceCount: 8,
-                            tileFov: 65.0
+                            // Kept from the saved entry: Save used to
+                            // drop its mask and switch it back on.
+                            mask: existing?.mask,
+                            faceCount: existing?.faceCount ?? 8,
+                            tileFov: existing?.tileFov ?? 65.0,
+                            enabled: existing?.enabled ?? true
                         )
                         onSave(cam)
                         dismiss()

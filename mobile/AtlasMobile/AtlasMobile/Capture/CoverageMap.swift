@@ -156,6 +156,49 @@ final class CoverageMap: @unchecked Sendable {
         }
     }
 
+    // MARK: - Saved sessions (SessionPreview)
+
+    /// Adds a scan of a saved session (raw/iphone/scan_NNN) with the
+    /// camera from its pose.json, as addScan does during capture, and
+    /// returns at once.
+    func addSavedScan(directory: URL, camera: DepthCamera) {
+        let gen = currentGeneration()
+        queue.async { [self] in
+            guard isCurrent(gen) else { return }
+            processScan(
+                directory: directory, camera: camera, generation: gen)
+        }
+    }
+
+    /// Returns once every depth map added so far is in the map.
+    func waitUntilIdle() {
+        queue.sync {}
+    }
+
+    /// The map with every depth map added so far. Waits for them, so
+    /// it's for a saved session, not during capture.
+    func finishedSnapshot() -> Snapshot {
+        queue.sync { [self] () -> Snapshot in
+            let data = snapshotData()
+            lock.lock()
+            defer { lock.unlock() }
+            latest = Snapshot(
+                version: nextVersion, count: data.count,
+                positions: data.positions, colors: data.colors,
+                indices: data.indices)
+            nextVersion += 1
+            published = stats
+            return latest
+        }
+    }
+
+    /// The counts of summary().
+    func currentStats() -> Stats {
+        lock.lock()
+        defer { lock.unlock() }
+        return published
+    }
+
     /// The latest point cloud. Cheap; safe on any thread.
     func snapshot() -> Snapshot {
         lock.lock()

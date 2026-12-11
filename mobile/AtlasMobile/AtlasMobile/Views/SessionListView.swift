@@ -1,8 +1,9 @@
 import SwiftUI
 
 /// The sessions on the phone, newest first, each with a thumbnail of one
-/// of its photos. Swipe left on a session, or touch and hold it, to name,
-/// export or delete it.
+/// of its photos. Tap a session to see its point cloud and footprint.
+/// Swipe left on a session, or touch and hold it, to name, export or
+/// delete it.
 struct SessionListView: View {
     @EnvironmentObject var sessionManager: CaptureSessionManager
     @State private var sessions: [SessionSummary] = []
@@ -33,7 +34,7 @@ struct SessionListView: View {
                         .foregroundColor(.secondary)
                 } else {
                     ForEach(sessions) { session in
-                        SessionRow(session: session)
+                        row(session)
                             .contextMenu { menu(for: session) }
                             .swipeActions(
                                 edge: .trailing, allowsFullSwipe: false
@@ -94,6 +95,22 @@ struct SessionListView: View {
             }
         } message: {
             Text("They have no scans. This can't be undone.")
+        }
+    }
+
+    /// Tapping a session opens its point cloud and footprint
+    /// (SessionViewerView); not the session being captured or one
+    /// without scans.
+    @ViewBuilder
+    private func row(_ session: SessionSummary) -> some View {
+        if session.scanCount > 0 && !isActive(session) {
+            NavigationLink {
+                SessionViewerView(sessionDirectory: session.url)
+            } label: {
+                SessionRow(session: session)
+            }
+        } else {
+            SessionRow(session: session)
         }
     }
 

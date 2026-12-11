@@ -46,6 +46,10 @@ struct InstaLensCalibration {
     /// world from 3.2 cm behind the front one. Zero when the record's
     /// translation is implausible (|b| outside 1-6 cm).
     let rearCentreInFront: SIMD3<Float>
+    /// The camera's serial number, empty if the record has none. Keys
+    /// RigCalibrationHistory, so its results stay with the camera that
+    /// took the photos.
+    let serial: String
     /// Camera, serial and offset version, for logs.
     let summary: String
 
@@ -358,6 +362,8 @@ struct InstaLensCalibration {
             front: lenses[0], rear: lenses[1],
             rearFromFront: rearFromFront,
             rearCentreInFront: rearCentre,
+            serial: text(1).trimmingCharacters(
+                in: .whitespacesAndNewlines.union(.controlCharacters)),
             summary: "\(text(2)) \(text(1)): factory lens calibration"
                 + " (offset v\(off.version))" + baseNote)
         return calib.isPlausible() ? calib : nil

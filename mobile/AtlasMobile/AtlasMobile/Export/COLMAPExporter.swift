@@ -145,6 +145,60 @@ final class COLMAPExporter {
         return M
     }
 
+    /// The 360 camera's mount as erpFromARKit uses it: the rotation of
+    /// the camera matrix (ExtrinsicOptimizer.seedToCameraMatrix) with
+    /// the rig correction folded in, and the 360 camera's centre in the
+    /// rig frame (portrait iPhone camera: x right, y down, z forward),
+    /// metres. A mount doesn't depend on the Mount Position it was
+    /// measured against, so RigCalibrationHistory keeps these.
+    static func mount(
+        _ ext: RigidTransform,
+        correction: simd_float3x3 = matrix_identity_float3x3,
+        shift: SIMD3<Float> = .zero
+    ) -> (rotation: simd_float3x3, centre: SIMD3<Float>) {
+        let T = ExtrinsicOptimizer.seedToCameraMatrix(ext)
+        let R = simd_float3x3(
+            SIMD3(T.columns.0.x, T.columns.0.y, T.columns.0.z),
+            SIMD3(T.columns.1.x, T.columns.1.y, T.columns.1.z),
+            SIMD3(T.columns.2.x, T.columns.2.y, T.columns.2.z)
+        )
+        let t = SIMD3<Float>(T.columns.3.x, T.columns.3.y, T.columns.3.z)
+        // As in erpFromARKit: c = -P R^T t + shift.
+        let rt: SIMD3<Float> = R.transpose * t
+        let centre: SIMD3<Float> = shift - portraitRotation * rt
+        let rotation: simd_float3x3 = R * correction
+        return (rotation, centre)
+    }
+
+    /// The Camera Settings values of a mount: erpFromARKit with these
+    /// values and no correction gives that mount (inverse of mount(_:)).
+    static func mountPosition(
+        rotation: simd_float3x3, centre: SIMD3<Float>
+    ) -> RigidTransform {
+        // t = -R_pano_rig c with R_pano_rig = R P^T.
+        let pc: SIMD3<Float> = portraitRotation.transpose * centre
+        let t: SIMD3<Float> = -(rotation * pc)
+        return ExtrinsicOptimizer.cameraMatrixToSeed(
+            rotation: rotation, translation: t)
+    }
+
+    /// setRigCorrection's arguments that make the export use this mount
+    /// rotation and, if given, this centre, with the Camera Settings
+    /// values `ext`. Without a centre the 360 camera stays where `ext`
+    /// puts it.
+    static func correctionToMount(
+        rotation: simd_float3x3,
+        centre: SIMD3<Float>?,
+        from ext: RigidTransform
+    ) -> (correction: simd_float3x3, shift: SIMD3<Float>) {
+        let seed = mount(ext)
+        let correction: simd_float3x3 =
+            seed.rotation.transpose * rotation
+        var shift = SIMD3<Float>(0, 0, 0)
+        if let centre { shift = centre - seed.centre }
+        return (correction, shift)
+    }
+
     /// Centre of the rear lens in the panorama frame the tiles' cam_from_pano
     /// is stated in, metres: the factory value (InstaLensCalibration), turned
     /// by the model's roll. Zero without a factory calibration, so rear
@@ -937,7 +991,10 @@ final class COLMAPExporter {
         return [UInt8](data.prefix(count))
     }
 
-    private static func loadImageRGBA(
+    /// An image as RGBX bytes, decoded with its long side at most
+    /// maxWidth (0: full size). Also used by SessionPreview for the
+    /// scans' colours.
+    static func loadImageRGBA(
         url: URL?,
         maxWidth: Int = 0
     ) -> (data: [UInt8], w: Int, h: Int)? {
@@ -1022,7 +1079,7 @@ final class COLMAPExporter {
     /// portrait JPEG decoded at any size (nearest pixel). The JPEG is the
     /// landscape buffer turned 90° CW: portrait x = (H_L - 1) - v,
     /// y = u. Grey without an image.
-    private static func sampleColor(
+    static func sampleColor(
         pixels: (data: [UInt8], w: Int, h: Int)?,
         u: Float, v: Float,
         landscapeW: Int, landscapeH: Int

@@ -23,7 +23,10 @@ KEEP = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity",
 ap = argparse.ArgumentParser()
 ap.add_argument("out")
 ap.add_argument("--hold", type=int, default=30)
-ap.add_argument("--dissolve", type=int, default=12, help="transition frames between scans")
+ap.add_argument("--dissolve", type=int, default=12, help="distinct transition frames between scans")
+ap.add_argument("--repeat", type=int, default=1,
+                help="show each transition frame this many times (hard links). The SuperSplat Viewer plays GSAF "
+                     "files from Lens Studio at 30 fps, so e.g. --dissolve 6 --repeat 6 = a 1.2 s fade")
 ap.add_argument("--mode", choices=["fade", "dither"], default="fade",
                 help="fade: both scans in every transition frame, opacity ramps; dither: random splat swap")
 ap.add_argument("--layers", type=float, default=4.0,
@@ -123,11 +126,12 @@ for i, (name, data) in enumerate(scans):
             make = lambda t=t, A=A, B=B: fade_frame(A, B, t)
         else:
             make = lambda t=t, A=A, B=B, ua=ua, ub=ub: np.concatenate([A[ua >= t], B[ub < t]])
-        emit(f"{na}->{nb} {k}/{args.dissolve}", make)
+        for _ in range(args.repeat):
+            emit(f"{na}->{nb} {k}/{args.dissolve}", make)
 
 (out / "frames.json").write_text(json.dumps({
     "note": "PLY sequence for GSAF encoding; frames share files via hard links", "hold": args.hold,
-    "dissolve": args.dissolve, "prefix": args.prefix, "mode": args.mode, "layers": args.layers, "frames": plan}, indent=1))
+    "dissolve": args.dissolve, "repeat": args.repeat, "prefix": args.prefix, "mode": args.mode, "layers": args.layers, "frames": plan}, indent=1))
 files = {str(p): p for p in unique.values()}.values()
 size = sum(p.stat().st_size for p in files)
 print(f"{frame} frames, {len(files)} distinct files, {size / 2**20:.0f} MB on disk -> {out}")

@@ -99,7 +99,9 @@ final class MiniMapCoverage: @unchecked Sendable {
         return latest
     }
 
-    private static func render(_ s: CoverageMap.Snapshot) -> Layer? {
+    /// The image of a map's cells (also for a saved session's map,
+    /// SessionPreview).
+    static func render(_ s: CoverageMap.Snapshot) -> Layer? {
         let n = s.count
         guard n > 0, s.positions.count >= 12 * n, s.colors.count >= 12 * n
         else { return nil }
@@ -229,10 +231,14 @@ struct MiniMapCanvas: View {
     let model: MiniMapModel
     /// A scale bar in the lower left corner.
     var showScale = false
+    /// Magnification about the view's centre, then a shift in points
+    /// (the session viewer's pinch and drag).
+    var zoom: CGFloat = 1
+    var pan: CGSize = .zero
 
     var body: some View {
         Canvas { context, size in
-            let fit = MiniMapFit(model, size: size)
+            let fit = MiniMapFit(model, size: size, zoom: zoom, pan: pan)
 
             if let layer = model.coverage {
                 let a = fit.point(layer.origin)
@@ -333,6 +339,9 @@ struct MiniMapCanvas: View {
 
 /// What the mini-map's colours mean.
 struct MiniMapLegend: View {
+    /// False for a saved session (no phone, no guide).
+    var live = true
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
@@ -340,17 +349,28 @@ struct MiniMapLegend: View {
                     entry(MiniMapStyle.sharp, "LiDAR, sharp photo")
                     entry(MiniMapStyle.lidarOnly, "LiDAR only")
                 }
-                GridRow {
-                    entry(.white, "Path and scans")
-                    entry(MiniMapStyle.phone, "You")
-                }
-                GridRow {
-                    entry(MiniMapStyle.color(.good), "360 shot")
-                    entry(MiniMapStyle.color(.moved), "360 shot, moved")
-                }
-                GridRow {
-                    entry(MiniMapStyle.color(.failed), "360 shot, no photo")
-                    entry(MiniMapStyle.target, "Next 360 spot (guide)")
+                if live {
+                    GridRow {
+                        entry(.white, "Path and scans")
+                        entry(MiniMapStyle.phone, "You")
+                    }
+                    GridRow {
+                        entry(MiniMapStyle.color(.good), "360 shot")
+                        entry(MiniMapStyle.color(.moved), "360 shot, moved")
+                    }
+                    GridRow {
+                        entry(MiniMapStyle.color(.failed), "360 shot, no photo")
+                        entry(MiniMapStyle.target, "Next 360 spot (guide)")
+                    }
+                } else {
+                    GridRow {
+                        entry(.white, "Path and scans")
+                        entry(MiniMapStyle.color(.good), "360 shot")
+                    }
+                    GridRow {
+                        entry(MiniMapStyle.color(.moved), "360 shot, moved")
+                        entry(MiniMapStyle.color(.failed), "360 shot, no photo")
+                    }
                 }
             }
             Text("Bright: walls and furniture. Faint: floor or ceiling"
@@ -401,29 +421,37 @@ private struct MiniMapFit {
     /// Points per metre.
     let scale: CGFloat
     let size: CGSize
+    let pan: CGSize
 
-    init(_ model: MiniMapModel, size: CGSize) {
+    init(
+        _ model: MiniMapModel, size: CGSize,
+        zoom: CGFloat = 1, pan: CGSize = .zero
+    ) {
         self.size = size
+        self.pan = pan
         let (lo, hi) = Self.bounds(of: model)
         center = (lo + hi) / 2
         let span = simd_max(hi - lo, SIMD2(repeating: Self.minSpan))
         let w = max(size.width - 2 * Self.margin, 1)
         let h = max(size.height - 2 * Self.margin, 1)
-        scale = min(w / CGFloat(span.x), h / CGFloat(span.y))
+        let fitted = min(w / CGFloat(span.x), h / CGFloat(span.y))
+        scale = fitted * max(zoom, 0.01)
     }
 
     func point(_ p: SIMD2<Float>) -> CGPoint {
-        CGPoint(
-            x: size.width / 2 + CGFloat(p.x - center.x) * scale,
-            y: size.height / 2 + CGFloat(p.y - center.y) * scale)
+        let dx = CGFloat(p.x - center.x) * scale
+        let dy = CGFloat(p.y - center.y) * scale
+        return CGPoint(
+            x: size.width / 2 + dx + pan.width,
+            y: size.height / 2 + dy + pan.height)
     }
 
-    /// The longest of 0.5, 1, 2, 5, 10, 20, 50 and 100 m that is at most
-    /// maxPoints long (0.5 m if none is).
+    /// The longest of 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50 and 100 m that is
+    /// at most maxPoints long (0.1 m if none is).
     static func scaleBarMetres(
         pointsPerMetre: CGFloat, maxPoints: CGFloat
     ) -> Double {
-        let lengths: [Double] = [0.5, 1, 2, 5, 10, 20, 50, 100]
+        let lengths: [Double] = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100]
         return lengths.last { CGFloat($0) * pointsPerMetre <= maxPoints }
             ?? lengths[0]
     }

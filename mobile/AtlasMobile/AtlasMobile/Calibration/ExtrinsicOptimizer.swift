@@ -654,6 +654,44 @@ enum ExtrinsicOptimizer {
         M.columns.3 = SIMD4(tErp, 1)
         return M
     }
+
+    /// Inverse of seedToCameraMatrix: the Camera Settings values
+    /// (degrees, metres) whose camera matrix has this rotation and
+    /// translation. Roll and yaw come out in (-180, 180], pitch in
+    /// [-90, 90].
+    static func cameraMatrixToSeed(
+        rotation: simd_float3x3, translation: SIMD3<Float>
+    ) -> RigidTransform {
+        // rotation = basisC * rSeed * basisD; both bases are rotations.
+        let rSeed: simd_float3x3 =
+            basisC.transpose * rotation * basisD.transpose
+        // simd matrices are indexed [column][row]. With
+        // rSeed = Rz(yaw) Ry(pitch) Rx(roll): r20 = -sin(pitch),
+        // r21 = cos(pitch) sin(roll), r22 = cos(pitch) cos(roll),
+        // r10 = sin(yaw) cos(pitch), r00 = cos(yaw) cos(pitch).
+        let r00 = rSeed[0][0], r10 = rSeed[0][1], r20 = rSeed[0][2]
+        let r01 = rSeed[1][0], r11 = rSeed[1][1]
+        let r21 = rSeed[1][2], r22 = rSeed[2][2]
+        let pitch: Float = -asin(max(-1, min(1, r20)))
+        let roll: Float
+        let yaw: Float
+        if abs(r20) < 0.99999 {
+            roll = atan2(r21, r22)
+            yaw = atan2(r10, r00)
+        } else {
+            // Pitch at +-90 deg: only yaw -+ roll is defined; roll 0.
+            roll = 0
+            yaw = atan2(-r01, r11)
+        }
+        // tErp = basisC * (-x, y, z), as in seedToCameraMatrix.
+        let tSeed: SIMD3<Float> = basisC.transpose * translation
+        let deg = 180 / Double.pi
+        return RigidTransform(
+            roll: Double(roll) * deg,
+            pitch: Double(pitch) * deg,
+            yaw: Double(yaw) * deg,
+            x: Double(-tSeed.x), y: Double(tSeed.y), z: Double(tSeed.z))
+    }
 }
 
 private extension FloatingPoint {

@@ -18,6 +18,9 @@ struct SessionExportView: View {
     /// The session's name (SessionDirectory.name), saved as it's typed.
     @State private var sessionName = ""
     @State private var rigCalResult: RigCalibrator.Result?
+    /// What the export did with the calibration history
+    /// (RigCalibrationHistory.plan), shown under the result.
+    @State private var rigHistoryNote: String?
     @State private var arkitCheck: ARKitTrackingCheck.Result?
     /// Rig calibration on the phone before a COLMAP export. Off by
     /// default: exports ended the app at "Calibrating rig" and the
@@ -43,6 +46,16 @@ struct SessionExportView: View {
                         Text(sessionDirectory.lastPathComponent)
                             .font(.caption2)
                             .foregroundColor(.secondary)
+                        // Not during an export: both read the whole
+                        // session.
+                        NavigationLink {
+                            SessionViewerView(
+                                sessionDirectory: sessionDirectory)
+                        } label: {
+                            Label("Point Cloud and Footprint",
+                                  systemImage: "cube.transparent")
+                        }
+                        .disabled(isRunning)
                     }
 
                     // Mode picker
@@ -111,8 +124,7 @@ struct SessionExportView: View {
                     Section("Rig Calibration on Phone") {
                         Toggle("Calibrate rig before export",
                                isOn: $onDeviceRigCalibration)
-                        Text("Experimental. Off: the export uses the rig "
-                             + "extrinsics as they are.")
+                        Text(Self.rigCalNote)
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -227,6 +239,12 @@ struct SessionExportView: View {
 
     // MARK: - Rig calibration section
 
+    private static let rigCalNote =
+        "Experimental. Off: the export uses the rig extrinsics as they"
+        + " are. On: each calibrated session is saved to the camera's"
+        + " calibration history, and a session that can't be calibrated"
+        + " uses the average of its earlier results."
+
     @ViewBuilder
     private func rigCalSection(
         _ cal: RigCalibrator.Result
@@ -263,6 +281,11 @@ struct SessionExportView: View {
         Text(cal.reason)
             .font(.caption2)
             .foregroundColor(.secondary)
+        if let note = rigHistoryNote {
+            Text(note)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
     }
 
     // MARK: - Progress section
@@ -357,10 +380,11 @@ struct SessionExportView: View {
         COLMAPExporter.resetRigCorrection()
         do {
             // Phase 1: rig calibration
-            let (cal, check) = await Task.detached(
+            let (cal, check, plan) = await Task.detached(
                 priority: .userInitiated
             ) { () async -> (RigCalibrator.Result,
-                             ARKitTrackingCheck.Result) in
+                             ARKitTrackingCheck.Result,
+                             RigCalibrationHistory.ExportPlan) in
                 let fm = FileManager.default
                 let rec = DataRecorder(
                     sessionDirectory: dir)
@@ -407,18 +431,21 @@ struct SessionExportView: View {
                     + "\(result.status.rawValue)")
                 ExportTrace.note("rig calibration done: "
                     + "\(result.status.rawValue)")
-                return (result, arkit)
+                // The session's own result when applied (and saved to
+                // the calibration history), else with calibration on
+                // the average of the camera's earlier results.
+                let plan = RigCalibrationHistory.plan(
+                    for: result, calibrationOn: calibrateRig,
+                    sessionDirectory: dir, scans: scans,
+                    camera: cfg.cameras.first)
+                return (result, arkit, plan)
             }.value
 
             rigCalResult = cal
+            rigHistoryNote = plan.note
             arkitCheck = check
-            if cal.status == .applied {
-                COLMAPExporter.setRigCorrection(
-                    cal.rigCorrectionForExport,
-                    shift: cal.rigShiftForExport)
-            } else {
-                COLMAPExporter.resetRigCorrection()
-            }
+            COLMAPExporter.setRigCorrection(
+                plan.correction, shift: plan.shift)
 
             // Phase 2: COLMAP export
             postProcessor.progress = ExportProgress(

@@ -126,7 +126,11 @@ clouds in plan and side view (blue = reference, red = aligned).
    Center 14, Scale 12, Color 8, Preserve Order off, Minimum Opacity 0.
 3. Before closing Lens Studio, run `python grab_gsaf.py <name>.gsaf [--dest <folder>]`. It copies the file
    out of Lens Studio's temp project (`%TEMP%\LensStudio_*`).
-4. Play at `fps = hold frames / seconds per scan` (for example 5 fps for 6 hold frames = 1.2 s).
+4. Playback speed: Lens Studio writes no frame rate into the GSAF, so the published SuperSplat Viewer
+   plays it at its default of **30 fps** (the editor's timeline fps setting is not published). Build the
+   frames for 30 fps: seconds per scan = `hold / 30`, fade = `dissolve × repeat / 30`. For example,
+   `--hold 90 --dissolve 6 --repeat 6` gives 3 s per scan and 1.2 s fades (378 frames for three scans,
+   still only 21 distinct files on disk because repeats are hard links).
 
 GSAF keeps base colour only (no view-dependent colour). Its position precision is set by the bounding
 box, which is why the far-floater crop matters: before cropping, one bathroom floater 2 km out blurred
