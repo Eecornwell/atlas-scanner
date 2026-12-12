@@ -85,8 +85,22 @@ final class COLMAPExporter {
         rigShift = .zero
     }
 
-    static let tileSize = 2048
+    /// Sides of the 360 tiles offered on the export screen, the first the
+    /// default. A 90 deg tile of 2048 px has 17.9 px/deg at its centre,
+    /// 3072 px has 26.8, about the 27.7 px/deg of the X5's full-size
+    /// 72 MP photo on its lens axis.
+    static let tileSizes = [2048, 3072]
+    /// UserDefaults key of the chosen side (SessionExportView).
+    static let tileSizeKey = "x5TileSize"
+    /// The side chosen on the export screen.
+    static var configuredTileSize: Int {
+        let v = UserDefaults.standard.integer(forKey: tileSizeKey)
+        return tileSizes.contains(v) ? v : tileSizes[0]
+    }
     static let tileFovDeg: Float = InstaTileLayout.fovDeg
+    /// Memory a full-size 360 photo decode must leave, beyond the decode
+    /// itself (fullSizeDecodeFits).
+    static let fullDecodeReserveMB = 600
     static let blurThreshold: Float = 300.0
     /// X5 shots scoring below min(x5BlurThreshold, x5BlurMedianFraction
     /// x session median) are dropped. 1000 dropped 9 of 13 sharp shots
@@ -219,9 +233,12 @@ final class COLMAPExporter {
     private let sparseDir: URL
     private let imagesDir: URL
     private let depthsDir: URL
+    /// Side of this export's 360 tiles (configuredTileSize when made).
+    private let tileSize: Int
 
     init(sessionDirectory: URL) {
         self.sessionDirectory = sessionDirectory
+        self.tileSize = Self.configuredTileSize
         self.sparseDir = sessionDirectory
             .appendingPathComponent("colmap/sparse/0")
         self.imagesDir = sessionDirectory
@@ -334,7 +351,7 @@ final class COLMAPExporter {
 
         guard let first = scans.first else { return }
 
-        let tileSize = Self.tileSize
+        let tileSize = self.tileSize
         let tileFovDeg = Self.tileFovDeg
         let f_tile = Float(tileSize) / (2.0 * tan(tileFovDeg * .pi / 360.0))
         let c_tile = Float(tileSize) / 2.0
@@ -1457,7 +1474,7 @@ final class COLMAPExporter {
         try fm.createDirectory(at: masksDir, withIntermediateDirectories: true)
 
         let slicer = ERPTileSlicer(
-            tileSize: Self.tileSize,
+            tileSize: tileSize,
             tileFovDeg: Self.tileFovDeg
         )
         let colorProfile = ColorProfileCalibrator.load()
@@ -1585,6 +1602,13 @@ final class COLMAPExporter {
             print("[Export] \(line)")
             ExportTrace.note(line)
         }
+
+        // How the dual-fisheye 360 photos were decoded for the tiles, for
+        // the trace.
+        var fullDecodes = 0
+        var reducedDecodes = 0
+        var fullDecodeSize = (0, 0)
+        var reducedDecodeSize = (0, 0)
 
         var scanIdx = 0
         for scan in scans { autoreleasepool {
@@ -1952,21 +1976,32 @@ final class COLMAPExporter {
                     if info.isDual {
                         // Direct tile from dual-fisheye —
                         // no 134 MB ERP intermediate.
-                        // loadPixels uses subsample for
-                        // >8000 px sources (~71 MB vs ~283 MB)
-                        let srcMax = max(
-                            3072,
-                            Self.tileSize * 8 / 2 + 1024)
+                        // The whole photo when it fits in memory
+                        // (283 MB for the X5's 11904 x 5952), else
+                        // half size (71 MB), as before build 12o.
+                        let fullSize = Self.fullSizeDecodeFits(
+                            width: info.w, height: info.h)
+                        let srcMax = fullSize
+                            ? max(info.w, info.h)
+                            : max(3072, tileSize * 4 + 1024)
                         let srcPx: (px: [UInt8],
                                     w: Int, h: Int)? =
                             autoreleasepool {
                                 DualFisheyeStitcher
                                     .loadPixels(
                                         url: erpURL,
-                                        maxWidth: srcMax)
+                                        maxWidth: srcMax,
+                                        subsample: !fullSize)
                             }
                         guard let src = srcPx
                         else { continue }
+                        if src.w >= info.w {
+                            fullDecodes += 1
+                            fullDecodeSize = (info.w, info.h)
+                        } else {
+                            reducedDecodes += 1
+                            reducedDecodeSize = (src.w, src.h)
+                        }
 
                         let model = cameraConfig.cameras
                             .first { $0.id == camId }?
@@ -2015,7 +2050,8 @@ final class COLMAPExporter {
                                             calibration: calib,
                                             rearLens: InstaTileLayout
                                                 .views[faceIdx]
-                                                .rearLens)
+                                                .rearLens,
+                                            antialias: true)
                                 {
                                     if let cp =
                                         colorProfile
@@ -2129,6 +2165,33 @@ final class COLMAPExporter {
                 }
             }
         } }
+
+        if fullDecodes + reducedDecodes > 0 {
+            var line = "360 tiles: \(tileSize) px"
+            if fullDecodes > 0 {
+                line += ", \(fullDecodes) photos at full size"
+                line += " (\(fullDecodeSize.0) x \(fullDecodeSize.1),"
+                line += " anti-aliased)"
+            }
+            if reducedDecodes > 0 {
+                line += ", \(reducedDecodes) at"
+                line += " \(reducedDecodeSize.0) x \(reducedDecodeSize.1)"
+                line += " (too little memory for full size)"
+            }
+            print("[Export] \(line)")
+            ExportTrace.note(line)
+        }
+    }
+
+    /// Whether a width x height 360 photo can be decoded at full size:
+    /// ImageIO's decoded image and the RGBA copy (8 bytes a pixel, 567 MB
+    /// for the X5's 11904 x 5952) plus fullDecodeReserveMB fit in the
+    /// memory iOS still allows the app. The export of the 114 scans of
+    /// 2026-12-03_09-44-33 peaked at 658 MB with 2,413 MB left.
+    static func fullSizeDecodeFits(width w: Int, height h: Int) -> Bool {
+        let decode = w * h * 8
+        let reserve = fullDecodeReserveMB * 1024 * 1024
+        return os_proc_available_memory() > decode + reserve
     }
 
     /// Memory footprint in MB (phys_footprint), the figure iOS compares

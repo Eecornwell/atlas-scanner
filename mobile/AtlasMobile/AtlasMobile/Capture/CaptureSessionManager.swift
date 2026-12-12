@@ -440,6 +440,13 @@ final class CaptureSessionManager: ObservableObject {
         arkitCapture.trajectoryRecorder = trajectoryRecorder
         arkitCapture.lidarFrameRecorder = lidarFrameRecorder
         arkitCapture.coverageMap = coverageMap
+        // The iPhone exposure limit (Camera Settings) and what the
+        // frames do with it.
+        arkitCapture.onLog = { [weak self] line in
+            Task { @MainActor in
+                self?.logMessage(line)
+            }
+        }
         arkitCapture.start()
 
         let configuredCount = insta360Manager.cameraConfig.cameras.count
@@ -1053,7 +1060,7 @@ final class CaptureSessionManager: ObservableObject {
         logMessage("STOP: task done")
     }
 
-    private static let buildTag = "12n"
+    private static let buildTag = "12o"
 
     func endSession() async {
         guard isSessionActive, !isEndingSession else { return }

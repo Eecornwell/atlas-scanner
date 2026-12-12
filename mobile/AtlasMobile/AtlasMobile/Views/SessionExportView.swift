@@ -11,6 +11,8 @@ struct SessionExportView: View {
 
     @State private var selectedMode: ExportMode = .colmapOnly
     @AppStorage("multiCameraExport") private var multiCameraExport = true
+    /// Side of the 360 tiles (COLMAPExporter.tileSizes).
+    @AppStorage(COLMAPExporter.tileSizeKey) private var x5TileSize = 2048
     @State private var isRunning = false
     @State private var isComplete = false
     @State private var isZipping = false
@@ -83,6 +85,18 @@ struct SessionExportView: View {
                                + "(SIMPLE_PINHOLE). Compatible with all pipelines.")
                             .font(.caption)
                             .foregroundColor(.secondary)
+                        if !multiCameraExport {
+                            Picker("360 tile size", selection: $x5TileSize) {
+                                ForEach(COLMAPExporter.tileSizes, id: \.self) {
+                                    Text("\($0) px").tag($0)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            Text(x5TileSize > COLMAPExporter.tileSizes[0]
+                                 ? Self.largeTileNote : Self.tileNote)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                     }
                 }
 
@@ -234,8 +248,22 @@ struct SessionExportView: View {
             .onChange(of: multiCameraExport) { _ in
                 isComplete = false
             }
+            .onChange(of: x5TileSize) { _, _ in
+                isComplete = false
+            }
         }
     }
+
+    // MARK: - 360 tile size
+
+    private static let tileNote =
+        "Tiles are cut from the full 72 MP photo. 3072 px keeps all of"
+        + " its detail."
+
+    private static let largeTileNote =
+        "Keeps all of the 72 MP photo's detail. Each tile has 2.25x the"
+        + " pixels (about 6-7 MB), so the export, zip and training take"
+        + " longer."
 
     // MARK: - Rig calibration section
 

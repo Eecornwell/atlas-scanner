@@ -1,6 +1,26 @@
 import ARKit
+import AVFoundation
 import Combine
+import CoreMedia
 import UIKit
+
+/// Camera Settings' limit on the iPhone camera's exposure time. Auto
+/// exposure then stays at or under it and raises ISO instead, so photos
+/// taken while walking blur less but are noisier in dim rooms. Auto lets
+/// ARKit use up to 1/60 s (2026-12-03: median 4.1 px of motion blur at
+/// 1/60 s, 46 of 114 iPhone images over the export's 5 px limit).
+enum IPhoneExposureLimit {
+    static let key = "iphoneMaxExposure"
+    /// Denominators offered (1/120 s, 1/250 s); 0 is auto.
+    static let choices = [0, 120, 250]
+
+    /// The chosen limit in seconds, nil for auto.
+    static var seconds: Double? {
+        let d = UserDefaults.standard.integer(forKey: key)
+        guard d > 0, choices.contains(d) else { return nil }
+        return 1 / Double(d)
+    }
+}
 
 /// Manages the ARKit session for LiDAR depth, RGB frames, and 6DoF pose tracking.
 final class ARKitCapture: NSObject, ObservableObject {
@@ -33,6 +53,19 @@ final class ARKitCapture: NSObject, ObservableObject {
     weak var lidarFrameRecorder: LiDARFrameRecorder?
     /// Injected by CaptureSessionManager for coverage visualization.
     weak var coverageMap: CoverageMap?
+    /// Gets lines for the capture log (the exposure limit), on the
+    /// thread of the ARSession delegate.
+    var onLog: ((String) -> Void)?
+
+    /// IPhoneExposureLimit.seconds when the session started.
+    private var exposureLimit: Double?
+    /// Frame time of the last check that frames keep to the limit.
+    private var exposureCheckTime: TimeInterval = 0
+    /// Times the limit was set again because frames went over it (ARKit
+    /// can reset the camera's settings when it reconfigures it).
+    private var exposureRetries = 0
+    private var exposureReported = false
+    private static let maxExposureRetries = 5
 
     private var lastDepthUpdate: TimeInterval = 0
     private var lastSpeedPose: simd_float4x4?
@@ -80,6 +113,93 @@ final class ARKitCapture: NSObject, ObservableObject {
         self.session = session
         self.configuration = config
         self.isRunning = true
+
+        exposureLimit = IPhoneExposureLimit.seconds
+        exposureCheckTime = 0
+        exposureRetries = 0
+        exposureReported = false
+        if let line = applyExposureLimit() {
+            onLog?(line)
+        }
+    }
+
+    /// Whether a limit was set on the camera since the app started.
+    private static var limitApplied = false
+
+    /// Sets the camera's longest auto-exposure time to exposureLimit
+    /// (AVCaptureDevice.activeMaxExposureDuration, kept within the active
+    /// format's range, as it must be). Without a limit the camera is left
+    /// as ARKit set it, or put back to its default if a limit was set
+    /// earlier in this run of the app. Returns a line for the log, nil
+    /// when there is nothing to report.
+    private func applyExposureLimit() -> String? {
+        if exposureLimit == nil, !Self.limitApplied { return nil }
+        guard let device = ARWorldTrackingConfiguration
+            .configurableCaptureDeviceForPrimaryCamera
+        else {
+            return "iPhone exposure limit: camera not configurable"
+        }
+        do {
+            try device.lockForConfiguration()
+        } catch {
+            return "iPhone exposure limit: "
+                + error.localizedDescription
+        }
+        defer { device.unlockForConfiguration() }
+        guard let limit = exposureLimit else {
+            device.activeMaxExposureDuration = .invalid
+            Self.limitApplied = false
+            return "iPhone exposure limit: off (auto)"
+        }
+        guard device.exposureMode == .continuousAutoExposure
+            || device.exposureMode == .autoExpose
+        else {
+            return "iPhone exposure limit: camera not in auto exposure"
+        }
+        let format = device.activeFormat
+        let wanted = CMTime(seconds: limit, preferredTimescale: 1_000_000)
+        let shortest = format.minExposureDuration
+        let longest = format.maxExposureDuration
+        let duration = CMTimeMaximum(
+            shortest, CMTimeMinimum(longest, wanted))
+        device.activeMaxExposureDuration = duration
+        Self.limitApplied = true
+        return String(
+            format: "iPhone exposure limit: 1/%.0f s, ISO up to %.0f",
+            1 / duration.seconds, format.maxISO)
+    }
+
+    /// Once a second, whether frames keep to the exposure limit; sets it
+    /// again if ARKit has reset it (up to maxExposureRetries times), and
+    /// logs the first frame's exposure under the limit.
+    private func checkExposureLimit(_ frame: ARFrame) {
+        guard let limit = exposureLimit,
+              frame.timestamp - exposureCheckTime >= 1.0
+        else { return }
+        exposureCheckTime = frame.timestamp
+        let t = frame.camera.exposureDuration
+        guard t > 0 else { return }
+        if t <= limit * 1.1 {
+            if !exposureReported {
+                exposureReported = true
+                onLog?(String(
+                    format: "iPhone exposure now 1/%.0f s", 1 / t))
+            }
+            return
+        }
+        guard exposureRetries < Self.maxExposureRetries else { return }
+        exposureRetries += 1
+        let line = applyExposureLimit() ?? "iPhone exposure limit reset"
+        if exposureRetries == Self.maxExposureRetries {
+            onLog?(String(
+                format: "iPhone exposure still 1/%.0f s after %ld tries;"
+                    + " the limit may not apply",
+                1 / t, exposureRetries))
+        } else {
+            onLog?(String(
+                format: "iPhone exposure 1/%.0f s over the limit, set"
+                    + " again: ", 1 / t) + line)
+        }
     }
 
     func stop() {
@@ -97,6 +217,11 @@ final class ARKitCapture: NSObject, ObservableObject {
             config.sceneReconstruction = []
         }
         session.run(config)
+        // Running the session again can reset the camera's settings.
+        if exposureLimit != nil {
+            exposureRetries = 0
+            _ = applyExposureLimit()
+        }
     }
 
     /// Captures the current ARFrame with all sensor data.
@@ -174,6 +299,7 @@ extension ARKitCapture: ARSessionDelegate {
         {
             DispatchQueue.main.async { self.lastCorrection = correction }
         }
+        checkExposureLimit(frame)
         let quality = qualityEstimator.add(frame)
         qualityLock.lock()
         latestQuality = quality

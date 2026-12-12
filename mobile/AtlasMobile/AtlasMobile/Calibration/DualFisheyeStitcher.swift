@@ -174,8 +174,8 @@ enum DualFisheyeStitcher {
                 false,
         ]
         // Hint JPEG decoder to use 1/2 subsample for
-        // large images (X5 72MP = 9504 wide), avoiding
-        // a ~228 MB full-resolution decode buffer.
+        // large images (the X5's 72 MP photo is 11904 x 5952),
+        // avoiding a ~283 MB full-resolution decode buffer.
         if subsample,
             let props =
             CGImageSourceCopyPropertiesAtIndex(
@@ -231,16 +231,19 @@ enum DualFisheyeStitcher {
         return UIImage(cgImage: cg)
     }
 
-    /// Load dual-fisheye pixels at reduced resolution via
-    /// CGImageSource thumbnailing.
+    /// Load dual-fisheye pixels, at most maxWidth wide, via
+    /// CGImageSource thumbnailing. With `subsample`, sources wider than
+    /// 8000 px are decoded at half size (5952 x 2976 for the X5's 72 MP
+    /// photo). Without it and with maxWidth at least the source's size,
+    /// at full size.
     static func loadPixels(
-        url: URL, maxWidth: Int
+        url: URL, maxWidth: Int, subsample: Bool = true
     ) -> (px: [UInt8], w: Int, h: Int)? {
         guard let source = CGImageSourceCreateWithURL(
             url as CFURL, nil),
             let cg = downsampleSource(
                 source, maxWidth: maxWidth,
-                subsample: true)
+                subsample: subsample)
         else { return nil }
         guard let r = extractPixels(cg) else { return nil }
         return (px: r.d, w: r.w, h: r.h)
@@ -398,6 +401,9 @@ enum DualFisheyeStitcher {
     /// `calibration`, the whole tile comes from one lens (`rearLens`), so
     /// it has no stitch seam; pixels that lens doesn't see are black.
     /// Without it, the nominal model with its 85-95 deg blend is used.
+    /// `antialias` (calibrated lens only) averages several samples where
+    /// a tile pixel covers more than one photo pixel, as when a full-size
+    /// photo is cut into 2048 px tiles (sliceTileWithCalibration).
     static func sliceTileFromDualFisheye(
         srcPx: [UInt8], srcW: Int, srcH: Int,
         tileSize: Int,
@@ -405,14 +411,16 @@ enum DualFisheyeStitcher {
         tileFovDeg: Float,
         rollDeg: Float,
         calibration: InstaLensCalibration? = nil,
-        rearLens: Bool = false
+        rearLens: Bool = false,
+        antialias: Bool = false
     ) -> [UInt8]? {
         if let calibration {
             return sliceTileWithCalibration(
                 srcPx: srcPx, srcW: srcW, srcH: srcH,
                 tileSize: tileSize, faceRotation: faceRotation,
                 tileFovDeg: tileFovDeg, rollDeg: rollDeg,
-                calibration: calibration, rearLens: rearLens)
+                calibration: calibration, rearLens: rearLens,
+                antialias: antialias)
         }
         let halfW = srcW / 2
         let radius = Float(srcH) * 0.47
@@ -793,7 +801,21 @@ enum DualFisheyeStitcher {
         return (out, outW, outH)
     }
 
-    /// Pinhole tile from one lens through its factory model.
+    /// A tile pixel whose footprint in the photo is wider than this many
+    /// photo pixels is averaged from 2 x 2 samples, beyond the second
+    /// value from 3 x 3 (antialias).
+    private static let footprint2x2: Float = 1.25
+    private static let footprint3x3: Float = 2.25
+
+    /// Pinhole tile from one lens through its factory model, one bilinear
+    /// sample per tile pixel. With `antialias`, a pixel whose footprint
+    /// in the photo (from its neighbours' positions) is wider than
+    /// footprint2x2 photo pixels averages n x n samples spread over it.
+    /// A 2048 px, 90 deg tile covers 1.4-1.5 photo pixels per pixel at
+    /// its centre in the X5's full-size 72 MP photo: one sample there
+    /// aliases (2026-12-03 scan_056: 49 dB against a 4 x 4 supersampled
+    /// tile; 62 dB with 2 x 2). 3072 px tiles and the half-size decode
+    /// stay at one sample.
     private static func sliceTileWithCalibration(
         srcPx: [UInt8], srcW: Int, srcH: Int,
         tileSize: Int,
@@ -801,7 +823,8 @@ enum DualFisheyeStitcher {
         tileFovDeg: Float,
         rollDeg: Float,
         calibration: InstaLensCalibration,
-        rearLens: Bool
+        rearLens: Bool,
+        antialias: Bool = false
     ) -> [UInt8]? {
         guard tileSize > 0, srcW > 1, srcH > 1 else { return nil }
         let lens = calibration.pixelLens(
@@ -815,25 +838,107 @@ enum DualFisheyeStitcher {
             / (2.0 * tan(tileFovDeg * .pi / 360.0))
         let tileCtr = Float(tileSize) / 2.0
         let Rt = faceRotation.transpose
-        var out = [UInt8](repeating: 0, count: tileSize * tileSize * 4)
+        let n = tileSize
+        var out = [UInt8](repeating: 0, count: n * n * 4)
 
-        for row in 0..<tileSize {
+        // Photo positions of a row of tile pixel centres, NaN where the
+        // lens doesn't see the ray.
+        let missing = SIMD2<Float>(.nan, .nan)
+        func projectRow(_ row: Int, into buffer: inout [SIMD2<Float>]) {
             let ry = (Float(row) + 0.5 - tileCtr) / tileF
-            for col in 0..<tileSize {
+            for col in 0..<n {
                 let rx = (Float(col) + 0.5 - tileCtr) / tileF
                 // The projection doesn't need a unit ray.
                 var p = Rt * SIMD3<Float>(rx, ry, 1)
                 if applyRoll { p = rolled(p, cos: cosR, sin: sinR) }
                 let l = rearLens ? toRear * p : p
-                let idx = (row * tileSize + col) * 4
+                buffer[col] = lens.project(l.x, l.y, l.z) ?? missing
+            }
+        }
+        // The rows above, at and below the one being drawn; prev and
+        // next only with antialias.
+        var prev = [SIMD2<Float>](repeating: missing, count: n)
+        var cur = [SIMD2<Float>](repeating: missing, count: n)
+        var next = [SIMD2<Float>](repeating: missing, count: n)
+        projectRow(0, into: &cur)
+        // Samples stay inside the lens's half of the buffer, as
+        // InstaPixelLens.project keeps its positions.
+        let clamp = (loX: lens.minX, hiX: lens.maxX - 0.001,
+                     hiY: lens.maxY - 0.001)
+
+        for row in 0..<n {
+            if antialias, row + 1 < n {
+                projectRow(row + 1, into: &next)
+            }
+            for col in 0..<n {
+                let idx = (row * n + col) * 4
                 out[idx + 3] = 255
-                guard let uv = lens.project(l.x, l.y, l.z) else {
-                    continue
+                let p = cur[col]
+                guard !p.x.isNaN else { continue }
+                var c = bilinear(srcPx, stride: stride, p)
+                if antialias {
+                    // The footprint's edges: the photo positions one tile
+                    // pixel right and one down (left or up at the last
+                    // column or row, or where the neighbour is outside
+                    // the lens).
+                    var ex = SIMD2<Float>(0, 0)
+                    if col + 1 < n, !cur[col + 1].x.isNaN {
+                        ex = cur[col + 1] - p
+                    } else if col > 0, !cur[col - 1].x.isNaN {
+                        ex = p - cur[col - 1]
+                    }
+                    var ey = SIMD2<Float>(0, 0)
+                    if row + 1 < n, !next[col].x.isNaN {
+                        ey = next[col] - p
+                    } else if row > 0, !prev[col].x.isNaN {
+                        ey = p - prev[col]
+                    }
+                    let fp = max(simd_length(ex), simd_length(ey))
+                    if fp > footprint2x2 {
+                        let m = fp > footprint3x3 ? 3 : 2
+                        c = footprintMean(
+                            srcPx, stride: stride, centre: p,
+                            ex: ex, ey: ey, samples: m, clamp: clamp)
+                    }
                 }
-                store(bilinear(srcPx, stride: stride, uv), &out, idx)
+                store(c, &out, idx)
+            }
+            if row + 1 < n {
+                if antialias {
+                    swap(&prev, &cur)
+                    swap(&cur, &next)
+                } else {
+                    projectRow(row + 1, into: &cur)
+                }
             }
         }
         return out
+    }
+
+    /// Mean of m x m bilinear samples spread evenly over a tile pixel's
+    /// footprint in the photo (centre and edge vectors), each kept inside
+    /// the lens's half of the buffer.
+    @inline(__always)
+    private static func footprintMean(
+        _ src: [UInt8], stride: Int, centre p: SIMD2<Float>,
+        ex: SIMD2<Float>, ey: SIMD2<Float>, samples m: Int,
+        clamp: (loX: Float, hiX: Float, hiY: Float)
+    ) -> SIMD3<Float> {
+        var sum = SIMD3<Float>(0, 0, 0)
+        let fm = Float(m)
+        for j in 0..<m {
+            let b: Float = (Float(j) + 0.5) / fm - 0.5
+            let along: SIMD2<Float> = b * ey
+            for i in 0..<m {
+                let a: Float = (Float(i) + 0.5) / fm - 0.5
+                let across: SIMD2<Float> = a * ex
+                var q: SIMD2<Float> = p + across + along
+                q.x = min(max(q.x, clamp.loX), clamp.hiX)
+                q.y = min(max(q.y, 0), clamp.hiY)
+                sum += bilinear(src, stride: stride, q)
+            }
+        }
+        return sum / Float(m * m)
     }
 
     /// Ideal equidistant fisheye (the camera COLMAPExporter declares) from

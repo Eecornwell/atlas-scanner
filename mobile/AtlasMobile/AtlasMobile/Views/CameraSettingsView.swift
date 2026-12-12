@@ -2,6 +2,9 @@ import SwiftUI
 
 struct CameraSettingsView: View {
     @State private var config = MultiCameraConfig.loadFromDeviceOrBundle()
+    /// Longest iPhone exposure: a denominator of
+    /// IPhoneExposureLimit.choices, 0 for auto.
+    @AppStorage(IPhoneExposureLimit.key) private var iphoneMaxExposure = 0
     @State private var showAddCamera = false
     @State private var editingIndex: Int?
     @State private var saveMessage: String?
@@ -48,6 +51,18 @@ struct CameraSettingsView: View {
                 } label: {
                     Label("Add Insta360 Camera", systemImage: "plus.circle")
                 }
+            }
+
+            Section {
+                Picker("Longest exposure", selection: $iphoneMaxExposure) {
+                    ForEach(IPhoneExposureLimit.choices, id: \.self) { d in
+                        Text(d == 0 ? "Auto" : "1/\(d) s").tag(d)
+                    }
+                }
+            } header: {
+                Text("iPhone Camera")
+            } footer: {
+                Text(Self.exposureNote)
             }
 
             if !config.cameras.isEmpty {
@@ -131,6 +146,11 @@ struct CameraSettingsView: View {
             }
         }
     }
+
+    private static let exposureNote =
+        "A shorter exposure blurs less when you move, but the image is"
+        + " noisier in dim rooms. Auto lets ARKit expose up to 1/60 s."
+        + " Applies from the next session."
 
     private func deleteCamera(at offsets: IndexSet) {
         var cameras = config.cameras
