@@ -1060,7 +1060,7 @@ final class CaptureSessionManager: ObservableObject {
         logMessage("STOP: task done")
     }
 
-    private static let buildTag = "12o"
+    private static let buildTag = "12q"
 
     func endSession() async {
         guard isSessionActive, !isEndingSession else { return }
