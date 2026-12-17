@@ -1739,255 +1739,61 @@ def write_rig_bin(output_dir, db_path, panoramas, session_path=None):
     global_frame_id = 1
 
     if is_multi_cam_session:
-        # UNIFIED RIG: All cameras (x5, x3, oak1) in ONE rig.
-        # Reference sensor: OAK-1 (pinhole) when present, matching mobile convention.
-        # Falls back to cam0 front face if no OAK-1.
+        # UNIFIED RIG: all cameras (X5, X3, OAK-1) in one rig. Each body's
+        # offset comes from the image poses, and cameras share a frame only
+        # where the rig reproduces their poses (see _build_unified_rig).
+        oak1_cam_idx = 3
+        try:
+            for _ck, _cc in (yaml.safe_load(mc_path.read_text()) or {}).get('cameras', {}).items():
+                if _cc.get('camera_hw') == 'oak1':
+                    oak1_cam_idx = int(_ck.split('_')[1])
+                    break
+        except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError, AttributeError):
+            pass
 
-        # Find cam0 front face (needed for ERP sensor transforms regardless of ref)
-        ref_cam_idx = min(cam_indices_present - {-1}) if cam_indices_present else 0
-        ref_cam_key = f'cam{ref_cam_idx}'
-        ref_subfolders = cam_to_subfolders.get(ref_cam_key, [])
-        if not ref_subfolders:
-            ref_cam_key = sorted(cam_to_subfolders.keys())[0] if cam_to_subfolders else None
-            ref_subfolders = cam_to_subfolders.get(ref_cam_key, []) if ref_cam_key else []
-
-        if ref_subfolders or has_oak1:
-            # cam0 front face rotation (used to compute ERP sensor_from_rig)
-            _erp_ref_sf = next((s for s in ref_subfolders if _face_idx(s) == REF_FACE),
-                               ref_subfolders[0] if ref_subfolders else None)
-            R_cam0_front_from_pano = FACES_CAM_FROM_PANO[_face_idx(_erp_ref_sf)] \
-                if _erp_ref_sf else np.eye(3)
-
-            # OAK-1 mounting
-            oak1_cam_idx = 3
-            if mc_path.exists():
-                try:
-                    for _ck, _cc in (yaml.safe_load(mc_path.read_text()) or {}).get('cameras', {}).items():
-                        if _cc.get('camera_hw') == 'oak1':
-                            oak1_cam_idx = int(_ck.split('_')[1])
-                            break
-                except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError):
-                    pass
-            oak1_mount = mounting_orientations.get(oak1_cam_idx, [0, 0, 0])
-            R_oak1_mount = R.from_euler('xyz', oak1_mount, degrees=True).as_matrix()
-            oak1_pos = mounting_positions.get(oak1_cam_idx, np.zeros(3))
-
-            if has_oak1 and 'face_oak1' in sf_to_new_cam_id:
-                # OAK-1 is the ref sensor
-                oak1_cam_id = sf_to_new_cam_id['face_oak1']
-                sensors = [(oak1_cam_id, True, None)]
-                sf_to_sensor_from_rig: dict[str, np.ndarray] = {}
-                sf_to_sensor_from_rig['face_oak1'] = np.eye(3)
-
-                # All ERP sensors relative to OAK-1
-                for cam_key in sorted(cam_to_subfolders.keys()):
-                    try:
-                        cam_idx = int(cam_key.replace('cam', ''))
-                    except ValueError:
-                        cam_idx = -1
-                    cam_mount = mounting_orientations.get(cam_idx, [0, 0, 0])
-                    R_cam_mount = R.from_euler('xyz', cam_mount, degrees=True).as_matrix()
-                    R_cam_from_oak1 = R_cam_mount @ R_oak1_mount.T
-                    cam_pos = mounting_positions.get(cam_idx, np.zeros(3))
-                    t_cam_from_oak1 = cam_pos - oak1_pos
-
-                    for sf in cam_to_subfolders[cam_key]:
-                        fi = _face_idx(sf)
-                        sf_cam_id = sf_to_new_cam_id[sf]
-                        R_sensor_from_rig = FACES_CAM_FROM_PANO[fi] @ R_cam_from_oak1
-                        sf_to_sensor_from_rig[sf] = R_sensor_from_rig
-                        q = R.from_matrix(R_sensor_from_rig).as_quat()
-                        if q[3] < 0:
-                            q = -q
-                        # t_face = -R_sensor_from_rig · c_camera_in_rig_frame
-                        c_cam_in_rig = t_cam_from_oak1
-                        t_face = -R_sensor_from_rig @ c_cam_in_rig
-                        sfr = [q[3], q[0], q[1], q[2],
-                               t_face[0], t_face[1], t_face[2]]
-                        sensors.append((sf_cam_id, False, sfr))
-
-                # Frame pose = OAK-1 pose when available, else derive from ERP
-                def _frame_pose_for(pn):
-                    if pn in oak1_by_pano:
-                        return img_id_to_pose[oak1_by_pano[pn]]  # OAK-1 is ref: sfr identity
-                    # Derive from first available ERP sensor
-                    for cam_key, pano_dict in by_cam_pano.items():
-                        for sf, iid in pano_dict.get(pn, {}).items():
-                            qw,qx,qy,qz,tx,ty,tz = img_id_to_pose[iid]
-                            R_s = R.from_quat([qx,qy,qz,qw]).as_matrix()
-                            t_s = np.array([tx,ty,tz])
-                            R_sfr_mat = sf_to_sensor_from_rig.get(sf, np.eye(3))
-                            _sfr_e = next(
-                                (sfr for sid, is_ref, sfr in sensors
-                                 if not is_ref and sfr is not None
-                                 and sid == sf_to_new_cam_id.get(sf)),
-                                None
-                            )
-                            t_sfr = np.array(_sfr_e[4:7]) if _sfr_e else np.zeros(3)
-                            R_rig = R_sfr_mat.T @ R_s
-                            t_rig = R_sfr_mat.T @ (t_s - t_sfr)
-                            q_r = R.from_matrix(R_rig).as_quat()
-                            if q_r[3] < 0: q_r = -q_r
-                            return (q_r[3],q_r[0],q_r[1],q_r[2],t_rig[0],t_rig[1],t_rig[2])
-                    return None
-
+        def _mounting_body_from_lidar(body):
+            """Fallback for a body without LiDAR poses: camera_from_lidar from
+            the mounting orientation and the calibrated camera centre."""
+            if body == 'oak1':
+                idx = oak1_cam_idx
+            elif body.startswith('cam') and body[3:].isdigit():
+                idx = int(body[3:])
             else:
-                # No OAK-1: cam0 front face is ref
-                _erp_ref_sf = next((s for s in ref_subfolders if _face_idx(s) == REF_FACE),
-                                   ref_subfolders[0])
-                ref_cam_id = sf_to_new_cam_id[_erp_ref_sf]
-                sensors = [(ref_cam_id, True, None)]
-                sf_to_sensor_from_rig = {_erp_ref_sf: np.eye(3)}
+                return None
+            if idx not in mounting_orientations or idx not in mounting_positions:
+                return None
+            R_m = R.from_euler('xyz', mounting_orientations[idx], degrees=True).as_matrix()
+            return R_m, -R_m @ np.asarray(mounting_positions[idx], dtype=float)
 
-                for cam_key in sorted(cam_to_subfolders.keys()):
-                    try:
-                        cam_idx = int(cam_key.replace('cam', ''))
-                    except ValueError:
-                        cam_idx = -1
-                    cam_mount = mounting_orientations.get(cam_idx, [0, 0, 0])
-                    ref_mount = mounting_orientations.get(ref_cam_idx, [0, 0, 0])
-                    R_cam_mount = R.from_euler('xyz', cam_mount, degrees=True).as_matrix()
-                    R_ref_mount = R.from_euler('xyz', ref_mount, degrees=True).as_matrix()
-                    R_cam_from_ref = R_cam_mount @ R_ref_mount.T
-                    cam_pos = mounting_positions.get(cam_idx, np.zeros(3))
-                    ref_pos = mounting_positions.get(ref_cam_idx, np.zeros(3))
-                    t = cam_pos - ref_pos
-
-                    for sf in cam_to_subfolders[cam_key]:
-                        if sf == _erp_ref_sf:
-                            continue
-                        fi = _face_idx(sf)
-                        sf_cam_id = sf_to_new_cam_id[sf]
-                        R_sensor_from_rig = FACES_CAM_FROM_PANO[fi] @ R_cam_from_ref @ R_cam0_front_from_pano.T
-                        sf_to_sensor_from_rig[sf] = R_sensor_from_rig
-                        q = R.from_matrix(R_sensor_from_rig).as_quat()
-                        if q[3] < 0: q = -q
-                        # t_face = -R_sensor_from_rig · c_camera_in_rig_frame
-                        c_cam_in_rig = R_cam0_front_from_pano.T @ t
-                        t_face = -R_sensor_from_rig @ c_cam_in_rig
-                        sfr = [q[3],q[0],q[1],q[2],t_face[0],t_face[1],t_face[2]]
-                        sensors.append((sf_cam_id, False, sfr))
-
-                oak1_cam_id = None
-
-                def _frame_pose_for(pn):
-                    ref_iid = by_cam_pano.get(ref_cam_key, {}).get(pn, {}).get(_erp_ref_sf)
-                    if ref_iid is not None:
-                        return img_id_to_pose[ref_iid]  # ref sensor: sfr is identity
-                    for cam_key, pano_dict in by_cam_pano.items():
-                        for sf, iid in pano_dict.get(pn, {}).items():
-                            qw,qx,qy,qz,tx,ty,tz = img_id_to_pose[iid]
-                            R_s = R.from_quat([qx,qy,qz,qw]).as_matrix()
-                            t_s = np.array([tx,ty,tz])
-                            R_sfr_mat = sf_to_sensor_from_rig.get(sf, np.eye(3))
-                            _sfr_e = next(
-                                (sfr for sid, is_ref, sfr in sensors
-                                 if not is_ref and sfr is not None
-                                 and sid == sf_to_new_cam_id.get(sf)),
-                                None
-                            )
-                            t_sfr = np.array(_sfr_e[4:7]) if _sfr_e else np.zeros(3)
-                            R_rig = R_sfr_mat.T @ R_s
-                            t_rig = R_sfr_mat.T @ (t_s - t_sfr)
-                            q_r = R.from_matrix(R_rig).as_quat()
-                            if q_r[3] < 0: q_r = -q_r
-                            return (q_r[3],q_r[0],q_r[1],q_r[2],t_rig[0],t_rig[1],t_rig[2])
-                    return None
-
-            # Build frames: group images by spatial proximity across cameras.
-            # At each physical stop, cam0/cam1/OAK-1 capture at slightly different
-            # times and get different pano numbers (e.g. 019, 020, 021). Group
-            # all images within STOP_RADIUS metres into one frame.
-            STOP_RADIUS = 0.05  # 5 cm — well above inter-camera jitter (~5 mm)
-
-            # Collect all (pano_num, cam_key, subfolder, img_id, center) tuples
-            all_images_with_pos = []
-            for cam_key, pano_dict in by_cam_pano.items():
-                for pn, faces in pano_dict.items():
-                    for sf, iid in faces.items():
-                        qw,qx,qy,qz,tx,ty,tz = img_id_to_pose[iid]
-                        # Camera center in world = -R_w2c.T @ t_w2c
-                        R_w2c = R.from_quat([qx,qy,qz,qw]).as_matrix()
-                        center = -R_w2c.T @ np.array([tx,ty,tz])
-                        all_images_with_pos.append((pn, cam_key, sf, iid, center))
-            for pn, iid in oak1_by_pano.items():
-                qw,qx,qy,qz,tx,ty,tz = img_id_to_pose[iid]
-                R_w2c = R.from_quat([qx,qy,qz,qw]).as_matrix()
-                center = -R_w2c.T @ np.array([tx,ty,tz])
-                all_images_with_pos.append((pn, 'oak1', 'face_oak1', iid, center))
-
-            # Group images by physical stop index.
-            # Each camera's pano number encodes the stop:
-            #   X5 (cam0): pano = 3*stop - 2  =>  stop = (pano + 2) // 3
-            #   X3 (cam1): pano = 3*stop - 1  =>  stop = (pano + 1) // 3
-            #   OAK-1:     pano = 3*stop       =>  stop = pano // 3
-            # Cameras at the same physical stop get the same stop index.
-            # This is robust to calibration corrections shifting camera centers.
-            def _stop_index(pn, cam_key):
-                if cam_key == 'oak1':
-                    return pn // 3
-                try:
-                    ci = int(cam_key.replace('cam', ''))
-                except ValueError:
-                    ci = 0
-                if ci == 0:   # X5
-                    return (pn + 2) // 3
-                else:          # X3 and others
-                    return (pn + 1) // 3
-
-            # Build stop_index -> list of (cam_id, iid, sf)
-            stop_groups: dict[int, list] = {}
-            for pn, cam_key, sf, iid, center in sorted(all_images_with_pos, key=lambda x: x[0]):
-                cam_id = sf_to_new_cam_id.get(sf)
-                if cam_id is None:
-                    continue
-                si = _stop_index(pn, cam_key)
-                stop_groups.setdefault(si, []).append((cam_id, iid, sf))
-
-            # Convert stop_groups to stops list (same format as before)
-            stops = [{'center': np.zeros(3), 'images': imgs}
-                     for si, imgs in sorted(stop_groups.items())]
-
+        built = _build_unified_rig(img_name_to_id, img_id_to_pose, sf_to_new_cam_id,
+                                   panoramas, _mounting_body_from_lidar)
+        if built is not None:
+            ref_id, sensors, rig_frames, rig_poses, rig_report = built
             frames = []
-            for stop in stops:
-                tiles = [(cam_id, iid) for cam_id, iid, _ in stop['images']]
-                if not tiles:
-                    continue
-                # Frame pose: prefer OAK-1 image, else first available
-                oak1_img = next(((cam_id, iid, sf) for cam_id, iid, sf in stop['images']
-                                 if sf == 'face_oak1'), None)
-                if oak1_img:
-                    pose = img_id_to_pose[oak1_img[1]]
-                else:
-                    first_sf = stop['images'][0][2]
-                    first_iid = stop['images'][0][1]
-                    qw,qx,qy,qz,tx,ty,tz = img_id_to_pose[first_iid]
-                    R_s = R.from_quat([qx,qy,qz,qw]).as_matrix()
-                    t_s = np.array([tx,ty,tz])
-                    R_sfr_mat = sf_to_sensor_from_rig.get(first_sf, np.eye(3))
-                    # sfr translation from the sensors list
-                    _sfr_entry = next(
-                        (sfr for sid, is_ref, sfr in sensors
-                         if not is_ref and sfr is not None
-                         and sid == sf_to_new_cam_id.get(first_sf)),
-                        None
-                    )
-                    t_sfr = np.array(_sfr_entry[4:7]) if _sfr_entry else np.zeros(3)
-                    # R_frame = R_sfr.T @ R_s
-                    # t_frame = R_sfr.T @ (t_s - t_sfr)
-                    R_rig = R_sfr_mat.T @ R_s
-                    t_rig = R_sfr_mat.T @ (t_s - t_sfr)
-                    q_r = R.from_matrix(R_rig).as_quat()
-                    if q_r[3] < 0: q_r = -q_r
-                    pose = (q_r[3],q_r[0],q_r[1],q_r[2],t_rig[0],t_rig[1],t_rig[2])
+            for pose, tiles in rig_frames:
                 frames.append((global_frame_id, pose, tiles))
                 global_frame_id += 1
-
-            ref_id = oak1_cam_id if (has_oak1 and 'face_oak1' in sf_to_new_cam_id) \
-                     else sf_to_new_cam_id.get(_erp_ref_sf, sensors[0][0])
+            # images.bin gets the poses the rig gives (identical for captures
+            # with a frame of their own, within the frame tolerance otherwise).
+            img_id_to_pose.update(rig_poses)
             if sensors and frames:
                 all_rigs.append((rig_id, ref_id, sensors, frames))
                 rig_id += 1
+            print(f"  Rig reference: {rig_report['ref_sensor']}; {rig_report['frames']} frames")
+            for _b, _info in sorted(rig_report['bodies'].items()):
+                _line = (f"    {_b}: {_info['captures']} captures, {_info['shared_frame']} in a "
+                         f"frame with another camera")
+                if _info['calibration_spread_deg'] is not None:
+                    _line += (f"; offset from {_info['from_lidar']} LiDAR poses "
+                              f"(spread {_info['calibration_spread_deg']:.3f}°)")
+                else:
+                    _line += "; no LiDAR poses, mounting values used"
+                print(_line)
+                if _info['same_stop_other_pose']:
+                    print(f"      {_info['same_stop_other_pose']} taken at another camera's stop but "
+                          f"the rig pose there differs by up to {_info['same_stop_max_cm']:.1f} cm / "
+                          f"{_info['same_stop_max_deg']:.2f}° (robot moved between the shots?); "
+                          f"they keep frames of their own")
 
     else:
         # SINGLE CAMERA: Original per-camera rig logic
@@ -2120,6 +1926,27 @@ def write_rig_bin(output_dir, db_path, panoramas, session_path=None):
     print(f'  Wrote rigs.bin: {len(all_rigs)} rigs, {total_frames} frames (IDs 1-{global_frame_id-1})')
 
 
+
+def rewrite_rig_files(sparse_dir, session_path):
+    """Rebuild rigs.bin and frames.bin, and images.bin from them, after the
+    poses in sparse_dir/images.bin changed (calibrate_rig.py's per-camera
+    corrections). Image names map back to their fusion_scan_<N> folders by
+    pano number, for the LiDAR poses. Returns _verify_export's (ok, errors)."""
+    sparse_dir, session_path = Path(sparse_dir), Path(session_path)
+    scan_dirs = {}
+    for d in session_path.glob('fusion_scan_*'):
+        try:
+            scan_dirs[int(d.name.split('_')[-1])] = d
+        except ValueError:
+            pass
+    tiles = {}
+    for name in _read_image_poses(sparse_dir / 'images.bin'):
+        tiles.setdefault(_pano_number(name), []).append({'rel_path': name})
+    panoramas = [{'scan_dir': scan_dirs.get(pn), 'tiles': t} for pn, t in tiles.items()]
+    write_rig_bin(sparse_dir, None, panoramas, session_path=session_path)
+    return _verify_export(sparse_dir)
+
+
 def _filter_sfm_to_lidar_extents(sfm_pts, lidar_pts, padding=0.5):
     """Remove SfM points outside the LiDAR AABB expanded by padding metres."""
     mn = lidar_pts.min(axis=0) - padding
@@ -2235,6 +2062,17 @@ def _write_oak1_list(colmap_dir):
     return list_path
 
 
+def _lidar_centre(pano):
+    """LiDAR position (COLMAP world) when the panorama's scan was taken, or the
+    camera centre if the scan has no trajectory. Scans of one stop share it,
+    while the cameras' own centres differ by their mounting offsets (the X3 sits
+    ~20 cm from the OAK-1), which can make the nearest camera centre a
+    neighbouring stop's."""
+    scan_dir = pano.get('scan_dir')
+    pose = _load_pose(Path(scan_dir), np.eye(4)) if scan_dir is not None else None
+    return pose[0] if pose is not None else np.asarray(pano['center'])
+
+
 def _write_oak1_tile_pairs(colmap_dir, erp_panoramas, oak1_panos, n_nearest=3):
     """Write match pairs between each OAK-1 image and the 360 face tiles of
     the same and neighbouring stops.
@@ -2248,16 +2086,16 @@ def _write_oak1_tile_pairs(colmap_dir, erp_panoramas, oak1_panos, n_nearest=3):
     if not oak1_panos or not erp_panoramas:
         return None
 
-    erp_centers = np.array([p['center'] for p in erp_panoramas])
+    erp_centers = np.array([_lidar_centre(p) for p in erp_panoramas])
     pairs_path = colmap_dir / 'oak1_tile_pairs.txt'
 
     with open(pairs_path, 'w') as pf:
         n_pairs = 0
         for oak1_p in oak1_panos:
             oak1_fname = oak1_p['tiles'][0]['rel_path']  # face_oak1/pano_NNN.jpg
-            oak1_center = oak1_p['center']
+            oak1_center = _lidar_centre(oak1_p)
 
-            # Find n_nearest ERP panoramas by spatial distance
+            # Find the n_nearest ERP panoramas by LiDAR position: the same stop first
             dists = np.linalg.norm(erp_centers - oak1_center, axis=1)
             nearest_idx = np.argsort(dists)[:n_nearest]
 
@@ -2278,8 +2116,8 @@ def _write_oak1_tile_pairs(colmap_dir, erp_panoramas, oak1_panos, n_nearest=3):
 
 def _write_oak1_cross_pairs(colmap_dir, erp_panoramas, oak1_panos, session_path, n_nearest=3):
     """Generate ERP slices matching each OAK-1 image's FOV using the confirmed
-    extrinsic projection. Uses the X5 panorama from the same shot (matched by
-    scan index) as the primary slice, plus n_nearest-1 spatially close ones."""
+    extrinsic projection, from the n_nearest ERP panoramas by LiDAR position
+    (the 360 shots of the same stop come first)."""
     if not oak1_panos or not erp_panoramas:
         return None
     import sys as _sys, numpy as _np
@@ -2289,9 +2127,7 @@ def _write_oak1_cross_pairs(colmap_dir, erp_panoramas, oak1_panos, session_path,
     slice_dir = colmap_dir / 'images' / 'face_erp_slice'
     slice_dir.mkdir(parents=True, exist_ok=True)
 
-    # Build scan_num -> erp_panorama lookup for direct index matching
-    erp_by_scan = {int(p['scan_dir'].name.split('_')[-1]): p for p in erp_panoramas}
-    erp_centers = _np.array([p['center'] for p in erp_panoramas])
+    erp_centers = _np.array([_lidar_centre(p) for p in erp_panoramas])
 
     pairs_path = colmap_dir / 'oak1_cross_pairs.txt'
     slice_list_path = colmap_dir / 'erp_slice_list.txt'
@@ -2305,22 +2141,12 @@ def _write_oak1_cross_pairs(colmap_dir, erp_panoramas, oak1_panos, session_path,
             if oak1_img is None:
                 continue
 
-            # Primary: match by scan index (OAK-1 scan N+offset -> X5 scan N)
-            oak1_num = int(oak1_scan.name.split('_')[-1])
-            n_erp = len(erp_panoramas)
-            # The X5 scan index is oak1_num - n_erp (they are numbered sequentially)
-            x5_num = oak1_num - n_erp
-            candidate_erps = []
-            if x5_num in erp_by_scan:
-                candidate_erps.append(erp_by_scan[x5_num])
-            # Also add spatially nearest (excluding already added)
-            dists = _np.linalg.norm(erp_centers - oak1_p['center'], axis=1)
-            for ni in _np.argsort(dists):
-                if len(candidate_erps) >= n_nearest:
-                    break
-                p = erp_panoramas[ni]
-                if p not in candidate_erps:
-                    candidate_erps.append(p)
+            # Nearest by LiDAR position. (Taking "OAK-1 scan number minus the
+            # number of ERP scans" as the X5 shot of the same stop only held for
+            # one capture order; with the X3 and X5 alternating it picked the
+            # wrong camera or the previous stop.)
+            dists = _np.linalg.norm(erp_centers - _lidar_centre(oak1_p), axis=1)
+            candidate_erps = [erp_panoramas[ni] for ni in _np.argsort(dists)[:n_nearest]]
 
             for erp_p in candidate_erps:
                 erp_img = cv2.imread(str(erp_p['erp_src']))
@@ -2597,7 +2423,7 @@ def _verify_export(output_dir):
         errors.append(
             f'{len(pose_errors)} images have rig/images.bin pose mismatch '
             f'(worst: {worst[0]} {worst[1]:.1f}mm {worst[2]:.3f}°) — '
-            f'frame poses missing full sensor offset'
+            f'pycolmap would read these images with the rig-derived poses'
         )
 
     return len(errors) == 0, errors
@@ -2792,7 +2618,7 @@ def _load_lidar_centers_for_model(output_dir, session_path):
 
 def _check_ba_against_lidar(after_poses, lidar_centers,
                              max_shift_m=0.10, max_scale_err=0.01):
-    """Return (ok, median_shift_m, scale_ratio) comparing BA output to LiDAR.
+    """Return (ok, median_shift_m, scale_ratio, max_shift_m) comparing BA output to LiDAR.
 
     Scale is estimated as the ratio of path lengths (BA / LiDAR) using the
     ordered sequence of camera centers.  A ratio outside [1-max_scale_err,
@@ -2801,7 +2627,7 @@ def _check_ba_against_lidar(after_poses, lidar_centers,
     """
     common = [n for n in after_poses if n in lidar_centers]
     if len(common) < 3:
-        return True, 0.0, 1.0  # not enough data — don't block
+        return True, 0.0, 1.0, 0.0  # not enough data — don't block
 
     shifts = np.array([
         np.linalg.norm(-after_poses[n][0].T @ after_poses[n][1] - lidar_centers[n])
@@ -2818,7 +2644,7 @@ def _check_ba_against_lidar(after_poses, lidar_centers,
     scale = ba_path / lid_path if lid_path > 1e-6 else 1.0
 
     ok = (max_shift <= max_shift_m) and (abs(scale - 1.0) <= max_scale_err)
-    return ok, median_shift, scale
+    return ok, median_shift, scale, max_shift
 
 
 def _run_rig_bundle_adjustment(colmap_dir, db_path, rig_config_path, output_dir,
@@ -2832,7 +2658,8 @@ def _run_rig_bundle_adjustment(colmap_dir, db_path, rig_config_path, output_dir,
     model's rigs and frames from rig_config.json (the known face rotations),
     then bundle_adjuster refines one pose per frame with the face rotations
     and intrinsics held fixed. If COLMAP fails, output_dir keeps the
-    triangulated model with the LiDAR poses. Returns True on success."""
+    triangulated model with the LiDAR poses. Returns (ok, reason): reason says
+    why the LiDAR poses were kept (None on success)."""
     before = _read_image_poses(output_dir / 'images.bin')
     rigged_dir = colmap_dir / 'sparse_rigged'
     if rigged_dir.exists():
@@ -2992,10 +2819,10 @@ def _run_rig_bundle_adjustment(colmap_dir, db_path, rig_config_path, output_dir,
         subprocess.run(_ba_cmd, check=True)
     except subprocess.CalledProcessError as e:
         print(f"  ⚠ colmap {e.cmd[1]} failed (exit {e.returncode}); keeping the LiDAR poses")
-        return False
+        return False, f"colmap {e.cmd[1]} failed (exit {e.returncode})"
     except OSError as e:
         print(f"  ⚠ Could not run colmap ({e}); keeping the LiDAR poses")
-        return False
+        return False, f"could not run colmap: {e}"
     finally:
         shutil.rmtree(rigged_dir, ignore_errors=True)
 
@@ -3016,18 +2843,19 @@ def _run_rig_bundle_adjustment(colmap_dir, db_path, rig_config_path, output_dir,
     if session_path is not None:
         try:
             lidar_centers_val = _load_lidar_centers_for_model(output_dir, session_path)
-            ba_ok, med_shift, scale = _check_ba_against_lidar(after, lidar_centers_val)
-            print(f"  BA vs LiDAR: median shift {med_shift*100:.1f} cm, "
+            ba_ok, med_shift, scale, max_shift = _check_ba_against_lidar(after, lidar_centers_val)
+            print(f"  BA vs LiDAR: median shift {med_shift*100:.1f} cm (max {max_shift*100:.1f} cm), "
                   f"path-length scale {scale:.4f}")
             if not ba_ok:
-                print(f"  ✗ BA validation failed (shift {med_shift*100:.1f} cm, "
-                      f"scale {scale:.4f}) — reverting to LiDAR poses")
+                reason = (f"validation: max shift from LiDAR {max_shift*100:.1f} cm (limit 10 cm), "
+                          f"median {med_shift*100:.1f} cm, path-length scale {scale:.4f} (limit ±1%)")
+                print(f"  ✗ BA {reason} — reverting to LiDAR poses")
                 # Restore pre-BA poses from 'before'
                 _revert_images_bin(output_dir / 'images.bin', before)
-                return False
+                return False, reason
         except Exception as _ve:
             print(f"  ⚠ BA validation skipped: {_ve}")
-    return True
+    return True, None
 
 
 def _revert_images_bin(images_bin, before_poses):
@@ -3409,43 +3237,13 @@ def run_pipeline(session_dir, exhaustive=True, bundle_adjustment=False,
                 if _p.exists():
                     _p.unlink()
 
-        ba_success = True
+        ba_success, ba_reason = True, None
         if bundle_adjustment:
-            ba_success = _run_rig_bundle_adjustment(colmap_dir, db_path, rig_config_path, output_dir,
-                                                    session_path=session_path)
+            ba_success, ba_reason = _run_rig_bundle_adjustment(
+                colmap_dir, db_path, rig_config_path, output_dir, session_path=session_path)
 
-    # ── Export verification, before zipping ──────────────────────────────────────
-    # pycolmap and COLMAP derive every image's pose from its frame and the rig
-    # (sensor_from_rig * rig_from_world), not from images.bin, so a frame that
-    # does not reproduce images.bin trains with wrong poses. write_rig_bin builds
-    # the rig from the image poses and writes images.bin from the rig, so any
-    # mismatch is a bug: fail instead of zipping a model with broken poses.
-    print("\nVerifying export...")
-    export_ok, export_errors = _verify_export(output_dir)
-    if not export_ok:
-        for err in export_errors:
-            print(f"  ✗ {err}")
-        print("\n⚠ Export verification FAILED — colmap.zip not written")
-        return False
-    print("✓ Export verification passed: every image has a frame and the rig reproduces its pose")
+        print(f"\n✓ Reconstruction complete: {output_dir}")
 
-    print("\nCreating colmap.zip...")
-    import zipfile COLMAP derive every image's pose from its frame and the rig
-    # (sensor_from_rig * rig_from_world), not from images.bin, so a frame that
-    # does not reproduce images.bin trains with wrong poses. write_rig_bin builds
-    # the rig from the image poses and writes images.bin from the rig, so any
-    # mismatch is a bug: fail instead of zipping a model with broken poses.
-    print("\nVerifying export...")
-    export_ok, export_errors = _verify_export(output_dir)
-    if not export_ok:
-        for err in export_errors:
-            print(f"  ✗ {err}")
-        print("\n⚠ Export verification FAILED — colmap.zip not written")
-        return False
-    print("✓ Export verification passed: every image has a frame and the rig reproduces its pose")
-
-    print("\nCreating colmap.zip...")
-    import zipfile
     # ── Shared: pose_source marker (written before rig files so calibrate_rig.py
     # can detect the session type even if rig writing fails)
     # Also record BA result so downstream tools know if poses were refined
@@ -3454,10 +3252,32 @@ def run_pipeline(session_dir, exhaustive=True, bundle_adjustment=False,
         pose_source_data['sfm'] = True
     if not poses_only and bundle_adjustment:
         pose_source_data['bundle_adjustment'] = 'success' if ba_success else 'failed'
+        if not ba_success and ba_reason:
+            pose_source_data['bundle_adjustment_reason'] = ba_reason
     with open(colmap_dir / 'pose_source.json', 'w') as _psf:
-    print(f"✓ colmap.zip: {zip_path}")
+        json.dump(pose_source_data, _psf)
 
-    return Truets  = []
+    # ── Shared: PLY export ───────────────────────────────────────────────────────────
+    # model_converter must run before write_rig_bin: COLMAP 3.14 crashes when
+    # reading rigs.bin + frames.bin during PLY export (ReadImagesBinary hits
+    # _Map_base::at on the rig sensor map). Write rig files after PLY export.
+    ply_out = colmap_dir / 'sparse' / 'reconstructed.ply'
+    subprocess.run([
+        'colmap', 'model_converter',
+        '--input_path', str(output_dir),
+        '--output_path', str(ply_out),
+        '--output_type', 'PLY',
+    ])
+    if ply_out.exists():
+        print(f"✓ Exported PLY: {ply_out}")
+
+    # Write rig files after model_converter
+    print("  Writing rig files (rigs.bin, frames.bin)...")
+    write_rig_bin(output_dir, db_path, panoramas, session_path=session_path)
+
+    print("  Building per-scan LiDAR cloud for points3D...")
+    import open3d as o3d
+    all_lidar_pts  = []
     all_lidar_cols = []
     scan_dirs_map  = {int(d.name.split('_')[-1]): d
                       for d in sorted(session_path.glob('fusion_scan_*'))
@@ -3618,6 +3438,21 @@ def run_pipeline(session_dir, exhaustive=True, bundle_adjustment=False,
     else:
         print("\n10. Skipping depth image generation (use --depth to enable)")
 
+    # ── Export verification, before zipping ──────────────────────────────────────
+    # pycolmap and COLMAP derive every image's pose from its frame and the rig
+    # (sensor_from_rig * rig_from_world), not from images.bin, so a frame that
+    # does not reproduce images.bin trains with wrong poses. write_rig_bin builds
+    # the rig from the image poses and writes images.bin from the rig, so any
+    # mismatch is a bug: fail instead of zipping a model with broken poses.
+    print("\nVerifying export...")
+    export_ok, export_errors = _verify_export(output_dir)
+    if not export_ok:
+        for err in export_errors:
+            print(f"  ✗ {err}")
+        print("\n⚠ Export verification FAILED — colmap.zip not written")
+        return False
+    print("✓ Export verification passed: every image has a frame and the rig reproduces its pose")
+
     print("\nCreating colmap.zip...")
     import zipfile
     zip_path = session_path / 'colmap.zip'
@@ -3645,26 +3480,6 @@ def run_pipeline(session_dir, exhaustive=True, bundle_adjustment=False,
                 continue
             zf.write(f, rel)
     print(f"✓ colmap.zip: {zip_path}")
-
-    # ── Export verification: check that all images have frames ───────────────────
-    # Note: the pose mismatch check may flag differences between write_rig_bin's
-    # sensor_from_rig (from calibration YAMLs) and images.bin poses (from LiDAR
-    # + any previous calibrate_rig corrections).  calibrate_rig will update
-    # frames.bin to match images.bin, so pose mismatches here are expected and
-    # not treated as failures.  Only structural issues (missing frames) fail.
-    print("\nVerifying export...")
-    export_ok, export_errors = _verify_export(output_dir)
-    structural_errors = [e for e in export_errors if 'no frame' in e]
-    pose_warnings = [e for e in export_errors if 'mismatch' in e]
-    if pose_warnings:
-        for w in pose_warnings:
-            print(f"  ⚠ {w} (will be fixed by calibrate_rig)")
-    if structural_errors:
-        for err in structural_errors:
-            print(f"  ✗ {err}")
-        print("\n⚠ Export verification FAILED — some images have no frame")
-        return False
-    print("✓ Export verification passed: all images have frames")
 
     return True
 

@@ -275,6 +275,28 @@ def main():
             # OAK-1: yaw offset is irrelevant since we match full image directly
             if is_oak1_session:
                 seed_yaw_deg = 0.0
+            # Single-fisheye sessions: the back lens (active lens) is at the
+            # ERP edges (yaw=±180°), not the center. Detect this by checking
+            # whether the valid pixels in the first image are at the edges.
+            # If so, shift seed_yaw by 180° so crops land on the valid region.
+            try:
+                import cv2 as _cv2
+                _first_imgs = sorted(_P(data_path).glob('*.png'))
+                _first_imgs = [f for f in _first_imgs if not f.name.endswith('_lidar_intensities.png')]
+                if _first_imgs:
+                    _probe = _cv2.imread(str(_first_imgs[0]), _cv2.IMREAD_UNCHANGED)
+                    if _probe is not None and _probe.ndim == 3 and _probe.shape[2] == 4:
+                        _alpha = _probe[:, :, 3]
+                        _h, _w = _alpha.shape
+                        _center_valid = np.count_nonzero(_alpha[:, _w//4:3*_w//4])
+                        _edge_valid   = np.count_nonzero(_alpha[:, :_w//4]) + \
+                                        np.count_nonzero(_alpha[:, 3*_w//4:])
+                        if _edge_valid > _center_valid:
+                            seed_yaw_deg = (seed_yaw_deg + 180.0) % 360.0
+                            print(f'Single-fisheye back-lens-at-edge detected: '
+                                  f'shifted seed_yaw by 180° -> {seed_yaw_deg:.1f}°')
+            except Exception:
+                pass
             print(f'Seed yaw offset: {seed_yaw_deg:.1f}° — biasing crop directions')
     except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as e:
         print(f'Could not read seed yaw: {e}')
@@ -300,6 +322,26 @@ def main():
             continue
         if lid_erp.shape != cam_erp.shape:
             lid_erp = cv2.resize(lid_erp, (cam_erp.shape[1], cam_erp.shape[0]), interpolation=cv2.INTER_AREA)
+
+        # Apply calibration mask (ATLAS_CALIBRATION_MASK env var) to zero out
+        # the scanner body / nadir in both ERP images before feature matching.
+        # Without this, SuperGlue finds features on the scanner body which
+        # appears in both the camera and LiDAR intensity images, producing
+        # false matches that corrupt the calibration result.
+        import os as _os2
+        _mask_path = _os2.environ.get('ATLAS_CALIBRATION_MASK', '')
+        if _mask_path and _os2.path.isfile(_mask_path):
+            _cal_mask = cv2.imread(_mask_path, cv2.IMREAD_GRAYSCALE)
+            if _cal_mask is not None:
+                if _cal_mask.shape != cam_erp.shape:
+                    _cal_mask = cv2.resize(_cal_mask, (cam_erp.shape[1], cam_erp.shape[0]),
+                                           interpolation=cv2.INTER_NEAREST)
+                # Mask is 0 where scanner body is — zero those pixels out
+                _zero = _cal_mask == 0
+                cam_erp[_zero] = 0
+                lid_erp[_zero] = 0
+                print(f'  Applied calibration mask: {_os2.path.basename(_mask_path)} '
+                      f'({_zero.sum()} px zeroed)')
 
         H, W = cam_erp.shape
         matching = Matching(config).eval().to(device)
