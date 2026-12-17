@@ -1193,7 +1193,23 @@ int _main(int argc, char* argv[]) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(500));
                         slots[ci].shutter_fired->store(false);
                         t_before = now_sec();
-                        url_opt = slots[ci].cam->TakePhoto();
+                        // Retry also uses a 30s timeout — the bare TakePhoto() call
+                        // can block indefinitely on a stalled camera, causing the
+                        // shell-side 90s timeout to fire instead of a clean failure.
+                        {
+                            auto prom2 = std::make_shared<std::promise<ins_camera::MediaUrl>>();
+                            auto fut2 = prom2->get_future();
+                            std::thread th2([&slots, ci, prom2]() {
+                                prom2->set_value(slots[ci].cam->TakePhoto());
+                            });
+                            th2.detach();
+                            if (fut2.wait_for(std::chrono::seconds(30)) == std::future_status::ready) {
+                                url_opt = fut2.get();
+                            } else {
+                                LOG_ERR("[stat] cam[" << ci << "] TakePhoto retry timed out after 30s");
+                                url_opt = std::nullopt;
+                            }
+                        }
                         t_after = now_sec();
                         url_empty = !url_opt.has_value() || url_opt->Empty() || !url_opt->IsSingleOrigin();
                     }

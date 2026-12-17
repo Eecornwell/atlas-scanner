@@ -52,8 +52,11 @@ while [[ $# -gt 0 ]]; do
         --no-colmap) EXPORT_COLMAP=false; shift ;;
         --calibrate-rig) CALIBRATE_RIG=true; shift ;;
         --no-calibrate-rig) CALIBRATE_RIG=false; shift ;;
+        --calibrate-rig-write-calib) CALIBRATE_RIG_WRITE_CALIB=true; shift ;;
         --bundle-adjustment) COLMAP_BUNDLE_ADJUSTMENT=true; shift ;;
         --no-bundle-adjustment) COLMAP_BUNDLE_ADJUSTMENT=false; shift ;;
+        --sfm) COLMAP_SFM=true; shift ;;
+        --no-sfm) COLMAP_SFM=false; shift ;;
         --lidar-voxel-size) COLMAP_LIDAR_VOXEL_SIZE="$2"; shift 2 ;;
         --camera-hw) CAMERA_HW="$2"; shift 2 ;;
         --num-cameras) NUM_CAMERAS="$2"; shift 2 ;;
@@ -623,10 +626,19 @@ print(d.get('cameras',{}).get(f'cam_{sys.argv[1]}',{}).get('camera_hw',''))
             else
                 _colmap_args="$_colmap_args --no-bundle-adjustment"
             fi
+            if [ "${COLMAP_SFM:-false}" = "true" ] || [ "$COLMAP_BUNDLE_ADJUSTMENT" = "true" ]; then
+                _colmap_args="$_colmap_args --sfm"
+            fi
+            if [ "${CALIBRATE_RIG:-false}" = "true" ] && [ "${COLMAP_SFM:-false}" != "true" ] && [ "$COLMAP_BUNDLE_ADJUSTMENT" != "true" ]; then
+                # calibrate_rig needs SfM poses — force --sfm
+                _colmap_args="$_colmap_args --sfm"
+            fi
             python3 "$ROS_WS_DIR/src/atlas-scanner/src/post_processing/panorama_sfm_colmap.py" "$SCAN_DIR" $_colmap_args
             if [ "$CALIBRATE_RIG" = "true" ]; then
                 echo "Running rig calibration (LiDAR-referenced extrinsic correction)..."
-                python3 "$ROS_WS_DIR/src/atlas-scanner/src/post_processing/calibrate_rig.py" "$SCAN_DIR"
+                _cal_args=""
+                [ "${CALIBRATE_RIG_WRITE_CALIB:-false}" = "true" ] && _cal_args="--write-calib"
+                python3 "$ROS_WS_DIR/src/atlas-scanner/src/post_processing/calibrate_rig.py" "$SCAN_DIR" $_cal_args
             fi
         fi
 

@@ -499,7 +499,7 @@ def generate_depth_images(session_dir, sparse_subdir='colmap/sparse/0', radius=3
     T_camera_lidar = _load_T_camera_lidar(session)
     T_lidar_camera = np.linalg.inv(T_camera_lidar)
 
-    depth_root = _safe_data(session / 'colmap' / 'depth_images')
+    depth_root = _safe_data(session / 'depth_images')
     depth_root.mkdir(exist_ok=True)
 
     # Delete any stale depth images whose size doesn't match the camera dimensions.

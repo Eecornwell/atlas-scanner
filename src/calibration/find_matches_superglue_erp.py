@@ -204,13 +204,20 @@ def main():
 
         _calib_path = None
 
-        # Priority 1: explicit path set by calibrate_camera.sh
-        _env_file = _os.environ.get('ATLAS_CALIBRATION_FILE', '')
-        if _env_file and _P(_env_file).exists():
-            _calib_path = _P(_env_file)
-            print(f'Seed calibration (ATLAS_CALIBRATION_FILE): {_calib_path}')
+        # Priority 0: explicit seed file (won't be overwritten by calibration)
+        _seed_file = _os.environ.get('ATLAS_CALIBRATION_SEED_FILE', '')
+        if _seed_file and _P(_seed_file).exists():
+            _calib_path = _P(_seed_file)
+            print(f'Seed calibration (ATLAS_CALIBRATION_SEED_FILE): {_calib_path}')
 
-        # Priority 2: cam index → multi_camera.yaml slot path
+        # Priority 1: explicit path set by calibrate_camera.sh
+        if _calib_path is None:
+            _env_file = _os.environ.get('ATLAS_CALIBRATION_FILE', '')
+            if _env_file and _P(_env_file).exists():
+                _calib_path = _P(_env_file)
+                print(f'Seed calibration (ATLAS_CALIBRATION_FILE): {_calib_path}')
+
+        # Priority 2: cam index → look for seed file first, then slot path
         if _calib_path is None:
             _cam_idx = _os.environ.get('ATLAS_CALIBRATION_CAM_INDEX', '')
             if _cam_idx:
@@ -232,10 +239,22 @@ def main():
                                  if v.get('camera_hw') == _sess_hw), {})
                     _calib_rel = _slot_cfg.get('calibration', '')
                     if _calib_rel:
-                        _slot_path = _src_root / 'config' / _calib_rel
-                        if _slot_path.exists():
-                            _calib_path = _slot_path
-                            print(f'Seed calibration (cam_{_cam_idx} slot): {_calib_path}')
+                        # Check for seed file first
+                        _slot_parts = _calib_rel.split('/')
+                        if len(_slot_parts) >= 3:
+                            _hw_name = _slot_parts[1]
+                            _position = _slot_parts[2]
+                            _seed_path = _src_root / 'config' / 'calibrations' / _hw_name / 'seeds' / f'{_position}_seed.yaml'
+                            if _seed_path.exists():
+                                _calib_path = _seed_path
+                                print(f'Seed calibration (auto-detected seed): {_calib_path}')
+                        
+                        # Fall back to slot path
+                        if _calib_path is None:
+                            _slot_path = _src_root / 'config' / _calib_rel
+                            if _slot_path.exists():
+                                _calib_path = _slot_path
+                                print(f'Seed calibration (cam_{_cam_idx} slot): {_calib_path}')
 
         # Priority 3: hw-level file from session_config.json
         if _calib_path is None:

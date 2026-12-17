@@ -14,6 +14,8 @@
 
 import json
 import numpy as np
+import sys
+import os
 from pathlib import Path
 from scipy.spatial.transform import Rotation as R
 
@@ -38,20 +40,33 @@ def T_to_vec7(T):
 
 
 def main():
-    calib_path = Path.home() / 'atlas_ws' / 'output' / 'calib.json'
+    # Determine output directory from command line or environment
+    if len(sys.argv) > 1:
+        output_dir = Path(sys.argv[1])
+    else:
+        _cam_idx = os.environ.get('ATLAS_CALIBRATION_CAM_INDEX', '')
+        if _cam_idx:
+            output_dir = Path.home() / f'atlas_ws/output_cam_{_cam_idx}'
+        else:
+            output_dir = Path.home() / 'atlas_ws/output'
+    
+    calib_path = output_dir / 'calib.json'
     if not calib_path.exists():
-        print("No calib.json found")
+        print(f"No calib.json found at {calib_path}")
         return
 
     with open(calib_path) as f:
         d = json.load(f)
 
     results = d.get('results', {})
-    seed_vec = results.get('init_T_lidar_camera')
-    auto_vec = results.get('init_T_lidar_camera_auto')
+    # seed_T_lidar_camera is written by seed_calib.py before initial_guess_manual runs
+    # init_T_lidar_camera is overwritten by initial_guess_manual with the residual
+    seed_vec = results.get('seed_T_lidar_camera')
+    auto_vec = results.get('init_T_lidar_camera')
 
     if not seed_vec or not auto_vec:
-        print("Missing seed or auto initial guess in calib.json")
+        print("Missing seed_T_lidar_camera or init_T_lidar_camera in calib.json")
+        print("  Make sure seed_calib.py ran before initial_guess_manual")
         return
 
     # T_lidar_camera_seed: the pre-applied rotation used to generate intensity image

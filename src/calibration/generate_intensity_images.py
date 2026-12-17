@@ -57,6 +57,22 @@ def _load_T_cam_lidar():
     import glob as _g, os as _os, json as _j
     src_root = Path(__file__).parent.parent
 
+    # Priority 0: explicit seed file override (won't be overwritten by calibration)
+    _seed_file = _os.environ.get('ATLAS_CALIBRATION_SEED_FILE', '')
+    if _seed_file and Path(_seed_file).exists():
+        try:
+            with open(_seed_file) as f:
+                calib = yaml.safe_load(f)
+            T = np.eye(4)
+            T[:3, :3] = Rotation.from_euler('xyz', [
+                calib['roll_offset'], calib['pitch_offset'], calib['yaw_offset']
+            ]).as_matrix()
+            T[:3, 3] = [calib['x_offset'], calib['y_offset'], calib['z_offset']]
+            print(f'  Using seed file: {_seed_file}')
+            return T
+        except (OSError, yaml.YAMLError, KeyError, TypeError) as e:
+            print(f'  Warning: could not load seed file {_seed_file}: {e}')
+
     # Detect camera_hw from output source JSONs first — this is the most reliable
     # source since it's written by combine_scans from session_config.json
     _source_jsons = sorted(_g.glob(str(Path.home() / 'atlas_ws/output/*_source.json')))
@@ -73,6 +89,60 @@ def _load_T_cam_lidar():
             pass
 
     # Priority 1: per-camera-slot from multi_camera.yaml
+    # Only use this if the detected hw matches what multi_camera.yaml has for that slot
+    _cam_idx = _os.environ.get('ATLAS_CALIBRATION_CAM_INDEX', '')
+    if _cam_idx:
+        try:
+            import yaml as _y
+            mc_path = src_root / 'config' / 'multi_camera.yaml'
+            if mc_path.exists():
+                mc = _y.safe_load(mc_path.read_text()) or {}
+                cam_cfg = mc.get('cameras', {}).get(f'cam_{_cam_idx}', {})
+                slot_hw = cam_cfg.get('camera_hw', '')
+                # Skip if detected hw doesn't match this slot's hw
+                if _detected_hw and slot_hw and _detected_hw != slot_hw:
+                    pass  # fall through to hw-level calibration
+                else:
+                    calib_rel = cam_cfg.get('calibration', '')
+                    if calib_rel:
+                        slot_path = src_root / 'config' / calib_rel
+                        
+                        # Priority 1a: Check for seed file first (won't be overwritten)
+                        # Derive seed path from slot path: calibrations/x3/right/fusion_calibration.yaml
+                        # -> calibrations/x3/seeds/right_seed.yaml
+                        slot_parts = calib_rel.split('/')
+                        if len(slot_parts) >= 3:  # e.g. ['calibrations', 'x3', 'right', 'fusion_calibration.yaml']
+                            hw_name = slot_parts[1]  # 'x3'
+                            position = slot_parts[2]  # 'right' or 'left' or 'center'
+                            seed_path = src_root / 'config' / 'calibrations' / hw_name / 'seeds' / f'{position}_seed.yaml'
+                            if seed_path.exists():
+                                try:
+                                    with open(seed_path) as f:
+                                        calib = yaml.safe_load(f)
+                                    T = np.eye(4)
+                                    T[:3, :3] = Rotation.from_euler('xyz', [
+                                        calib['roll_offset'], calib['pitch_offset'], calib['yaw_offset']
+                                    ]).as_matrix()
+                                    T[:3, 3] = [calib['x_offset'], calib['y_offset'], calib['z_offset']]
+                                    print(f'  Using seed file: {seed_path}')
+                                    return T
+                                except (OSError, yaml.YAMLError, KeyError, TypeError):
+                                    pass
+                        
+                        # Priority 1b: Fall back to slot calibration file
+                        if slot_path.exists():
+                            with open(slot_path) as f:
+                                calib = yaml.safe_load(f)
+                            T = np.eye(4)
+                            T[:3, :3] = Rotation.from_euler('xyz', [
+                                calib['roll_offset'], calib['pitch_offset'], calib['yaw_offset']
+                            ]).as_matrix()
+                            T[:3, 3] = [calib['x_offset'], calib['y_offset'], calib['z_offset']]
+                            return T
+        except (OSError, yaml.YAMLError, KeyError, TypeError):
+            pass
+
+    # Priority 2: hw-level calibration
     # Only use this if the detected hw matches what multi_camera.yaml has for that slot
     _cam_idx = _os.environ.get('ATLAS_CALIBRATION_CAM_INDEX', '')
     if _cam_idx:
@@ -570,12 +640,11 @@ def generate_intensity_image(ply_file, output_image, point_indices_image, camera
                 cam_gray_path = None
             if cam_gray_path:
                 cv2.imwrite(cam_gray_path, cam_gray)
-            if is_oak1:
-                # Write clean grayscale as root PNG for SuperGlue
-                try:
-                    cv2.imwrite(str(_safe_output(camera_image)), cam_gray)
-                except ValueError:
-                    pass
+            # Overwrite root PNG with masked grayscale so SuperGlue uses the masked image
+            try:
+                cv2.imwrite(str(_safe_output(camera_image)), cam_gray)
+            except ValueError:
+                pass
 
     # Zero lidar rows outside camera coverage (with same margin)
     intensity_image[max(0, cam_valid_row_limit - BOUNDARY_MARGIN):, :] = 0

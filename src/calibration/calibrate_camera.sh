@@ -204,10 +204,6 @@ fi
 export ATLAS_CALIBRATION_MASK="${MASK_FILE:-}"
 export ATLAS_CALIBRATION_CAM_INDEX="$CAM_INDEX"
 export ATLAS_CALIBRATION_CAM_HW="$CAM_HW"
-# Set the exact calibration file path so find_matches_superglue_erp.py uses
-# the same per-slot calibration that generate_intensity_images.py used.
-# Without this, SuperGlue reads the hw-level file and aims crops at the wrong
-# ERP region for cameras with non-zero yaw (cam_1 left, cam_2 right).
 export ATLAS_CALIBRATION_FILE="$CALIB_OUTPUT"
 
 python3 "$SCRIPT_DIR/generate_intensity_images.py" "$OUTPUT_DIR"
@@ -242,13 +238,8 @@ fi
 # Step 5: Initial guess
 echo ""
 echo "Step 5: Computing initial guess..."
-if [ -f "$CALIB_OUTPUT" ]; then
-    echo "  Seeding from existing: $(basename $CALIB_OUTPUT)"
-    python3 "$SCRIPT_DIR/compose_initial_guess.py" "$OUTPUT_DIR" --seed "$CALIB_OUTPUT"
-elif [ -d "$CALIB_TOOL_DIR" ]; then
+if [ -d "$CALIB_TOOL_DIR" ]; then
     (cd "$CALIB_TOOL_DIR" && ./initial_guess_manual --data_path "$OUTPUT_DIR")
-else
-    python3 "$SCRIPT_DIR/compose_initial_guess.py" "$OUTPUT_DIR"
 fi
 
 # Step 6: Optimize

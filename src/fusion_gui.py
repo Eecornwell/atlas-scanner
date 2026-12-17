@@ -796,18 +796,22 @@ class FusionCaptureGUI:
         ttk.Checkbutton(btn_frame, text="Full SfM matching (slow — poses-only default)",
                         variable=self.colmap_sfm_var).grid(
             row=9, column=0, columnspan=2, sticky=tk.W, padx=6, pady=(0, 2))
-        ttk.Checkbutton(btn_frame, text="Calibrate rig after export (correct extrinsic error)",
-                        variable=self.calibrate_rig_var).grid(
-            row=10, column=0, columnspan=2, sticky=tk.W, padx=6, pady=(0, 2))
         ttk.Checkbutton(btn_frame, text="Bundle adjustment (runs full SfM)",
                         variable=self.colmap_ba_var).grid(
+            row=10, column=0, columnspan=2, sticky=tk.W, padx=6, pady=(0, 2))
+        ttk.Checkbutton(btn_frame, text="Calibrate rig after export (correct extrinsic error)",
+                        variable=self.calibrate_rig_var).grid(
             row=11, column=0, columnspan=2, sticky=tk.W, padx=6, pady=(0, 2))
+        self.calibrate_rig_write_calib_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(btn_frame, text="  Write calibration corrections to YAML (permanent fix)",
+                        variable=self.calibrate_rig_write_calib_var).grid(
+            row=12, column=0, columnspan=2, sticky=tk.W, padx=18, pady=(0, 2))
         # ── Viewers ───────────────────────────────────────────────────────
-        _pp_sep(12, "Viewers")
-        _pp_btn(14, 0, "View Point Cloud (Web)",       self._pp_web_viewer)
-        _pp_btn(14, 1, "Per-Scan Alignment Viewer",    self._pp_toggle_viewer)
-        _pp_btn(15, 0, "COLMAP Viewer",               self._pp_colmap_viewer)
-        _pp_btn(15, 1, "Depth-RGB Overlay",           self._pp_depth_overlay)
+        _pp_sep(13, "Viewers")
+        _pp_btn(15, 0, "View Point Cloud (Web)",       self._pp_web_viewer)
+        _pp_btn(15, 1, "Per-Scan Alignment Viewer",    self._pp_toggle_viewer)
+        _pp_btn(16, 0, "COLMAP Viewer",               self._pp_colmap_viewer)
+        _pp_btn(16, 1, "Depth-RGB Overlay",           self._pp_depth_overlay)
 
         # Output log for post-processing tab
         self._pp_log = scrolledtext.ScrolledText(pp_tab, font=('Consolas', 8), height=10, state='disabled')
@@ -1152,6 +1156,8 @@ class FusionCaptureGUI:
             'colmap_sfm':        self.colmap_sfm_var.get(),
             'colmap_ba':         self.colmap_ba_var.get(),
             'calibrate_rig':     self.calibrate_rig_var.get(),
+            'calibrate_rig_write_calib': bool(getattr(self, 'calibrate_rig_write_calib_var', None)
+                                              and self.calibrate_rig_write_calib_var.get()),
             'interval':          self.interval_var.get(),
         }
         # Start fusion process in separate thread
@@ -1261,8 +1267,12 @@ class FusionCaptureGUI:
             cmd += ['--interval', str(_interval)]
             cmd.append('--icp' if params['icp'] else '--no-icp')
             cmd.append('--colmap' if params['colmap'] else '--no-colmap')
+            if params['colmap_sfm'] or params['colmap_ba']:
+                cmd.append('--sfm')
             cmd.append('--bundle-adjustment' if params['colmap_ba'] else '--no-bundle-adjustment')
             cmd.append('--calibrate-rig' if params['calibrate_rig'] else '--no-calibrate-rig')
+            if params['calibrate_rig'] and params.get('calibrate_rig_write_calib'):
+                cmd.append('--calibrate-rig-write-calib')
             self.fusion_process = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
@@ -2096,16 +2106,68 @@ class FusionCaptureGUI:
         sess = self._pp_session()
         if not sess: self._pp_log_write("\n[!] No session selected.\n"); return
         _ba = bool(getattr(self, 'colmap_ba_var', None) and self.colmap_ba_var.get())
+        _sfm = bool(getattr(self, 'colmap_sfm_var', None) and self.colmap_sfm_var.get())
+        _cal_rig = bool(getattr(self, 'calibrate_rig_var', None) and self.calibrate_rig_var.get())
+        _write_calib = bool(getattr(self, 'calibrate_rig_write_calib_var', None)
+                            and self.calibrate_rig_write_calib_var.get())
         cmd = [sys.executable, str(self.script_dir / 'post_processing/panorama_sfm_colmap.py'), sess,
                '--bundle-adjustment' if _ba else '--no-bundle-adjustment']
-        if getattr(self, 'colmap_sfm_var', None) and self.colmap_sfm_var.get():
+        if _sfm or _ba:  # BA implies SfM; calibrate_rig also needs SfM to have independent poses
+            cmd.append('--sfm')
+        if _cal_rig and not (_sfm or _ba):
+            # Calibrate rig needs SfM poses to compare against LiDAR — warn and force SfM
+            self._pp_log_write(
+                "  Note: Calibrate rig requires full SfM — enabling --sfm automatically.\n")
             cmd.append('--sfm')
         voxel = getattr(self, 'colmap_lidar_voxel_size', 0.0)
         if voxel > 0:
             cmd += ['--lidar-voxel-size', str(voxel)]
         else:
             self._pp_log_write(f"  (COLMAP_LIDAR_VOXEL_SIZE={voxel} — no LiDAR downsampling)\n")
-        self._pp_run("Export COLMAP Model", cmd)
+
+        if _cal_rig:
+            # Chain calibrate_rig after the export completes
+            cal_cmd = [sys.executable,
+                       str(self.script_dir / 'post_processing/calibrate_rig.py'), sess]
+            if _write_calib:
+                cal_cmd.append('--write-calib')
+
+            def _run_chained():
+                import subprocess as _sp, os as _os
+                _safe_env = {
+                    k: os.environ[k] for k in (
+                        'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL',
+                        'ROS_DISTRO', 'ROS_VERSION', 'AMENT_PREFIX_PATH',
+                        'COLCON_PREFIX_PATH', 'CMAKE_PREFIX_PATH',
+                        'LD_LIBRARY_PATH', 'PYTHONPATH',
+                        'DISPLAY', 'XAUTHORITY', 'XDG_RUNTIME_DIR',
+                        'DBUS_SESSION_BUS_ADDRESS',
+                    ) if k in os.environ
+                }
+                _safe_env['PYTHONUNBUFFERED'] = '1'
+                _safe_env['ATLAS_GUI_MODE'] = '1'
+                for step_label, step_cmd in [
+                    ("Export COLMAP Model", cmd),
+                    ("Calibrate Rig", cal_cmd),
+                ]:
+                    safe_cmd_str = ' '.join(str(a) for a in step_cmd)
+                    self.root.after(0, self._pp_log_write,
+                                    f"\n>> {step_label}\n   {safe_cmd_str}\n")
+                    proc = _sp.Popen(step_cmd, stdout=_sp.PIPE, stderr=_sp.STDOUT,
+                                     text=True, bufsize=1, env=_safe_env)
+                    for line in proc.stdout:
+                        self.root.after(0, self._pp_log_write, line.replace('\r', ''))
+                    proc.wait()
+                    status = 'Done' if proc.returncode == 0 else f'FAILED (exit {proc.returncode})'
+                    self.root.after(0, self._pp_log_write, f"{status}\n")
+                    if proc.returncode != 0:
+                        self.root.after(0, self._pp_log_write,
+                                        f"  Stopped at: {step_label}\n")
+                        return
+            import threading as _th
+            _th.Thread(target=_run_chained, daemon=True).start()
+        else:
+            self._pp_run("Export COLMAP Model", cmd)
 
     def _pp_web_viewer(self):
         sess = self._pp_session()
@@ -2186,11 +2248,14 @@ class FusionCaptureGUI:
         sess = self._pp_session()
         if not sess: self._pp_log_write("\n[!] No session selected.\n"); return
         if not (pathlib.Path(sess) / 'colmap' / 'pose_source.json').exists():
-            self._pp_log_write("\n[!] No pose_source.json found \u2014 run Export COLMAP Model first.\n")
+            self._pp_log_write("\n[!] No pose_source.json found — run Export COLMAP Model first.\n")
             return
-        self._pp_run("Calibrate Rig", [sys.executable,
-                                       str(self.script_dir / 'post_processing/calibrate_rig.py'),
-                                       sess])
+        cmd = [sys.executable,
+               str(self.script_dir / 'post_processing/calibrate_rig.py'),
+               sess]
+        if getattr(self, 'calibrate_rig_write_calib_var', None) and self.calibrate_rig_write_calib_var.get():
+            cmd.append('--write-calib')
+        self._pp_run("Calibrate Rig", cmd)
 
     def _pp_colmap_viewer(self):
         sess = self._pp_session()
@@ -2461,11 +2526,34 @@ class FusionCaptureGUI:
             # cross-modal matches). Skip initial_guess_manual too — the 3D
             # viewer doesn't initialize to the camera's viewpoint so point
             # picking is impractical. Go straight to calibrate from the seed.
+            #
+            # Also skip initial_guess_auto when a seed file exists — the seed
+            # provides a better starting point than RANSAC with few matches.
             _skip_dvl = False
             _oak1_skip_initial_guess = (hw == 'oak1')
+            
+            # Check if a seed file exists for this camera
+            _has_seed_file = False
+            try:
+                import yaml as _y2
+                _mc2 = _y2.safe_load((self.script_dir / 'config' / 'multi_camera.yaml').read_text()) or {}
+                _calib_rel = _mc2.get('cameras', {}).get(f'cam_{actual_slot_idx}', {}).get('calibration', '')
+                if _calib_rel:
+                    _slot_parts = _calib_rel.split('/')
+                    if len(_slot_parts) >= 3:
+                        _hw_name = _slot_parts[1]
+                        _position = _slot_parts[2]
+                        _seed_path = self.script_dir / 'config' / 'calibrations' / _hw_name / 'seeds' / f'{_position}_seed.yaml'
+                        _has_seed_file = _seed_path.exists()
+                        if _has_seed_file:
+                            self.root.after(0, self._cal_log_write, f'  Found seed file: {_seed_path.name} - will skip initial_guess_auto\n')
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                pass
+            
+            _skip_initial_guess = _oak1_skip_initial_guess or _has_seed_file
 
             if not _skip_dvl:
-                if not _oak1_skip_initial_guess:
+                if not _skip_initial_guess:
                     if guess != 'manual':
                         steps.append(("5. Initial Guess (Auto)", [
                             str(dvl / 'initial_guess_auto'), '--data_path', output]))
@@ -2473,7 +2561,8 @@ class FusionCaptureGUI:
                         steps.append(("5. Initial Guess (Manual — pick 3+ point pairs, then close window)", [
                             str(dvl / 'initial_guess_manual'), '--data_path', output]))
                 else:
-                    steps.append(("5. Initial Guess (Skipped — using seed for OAK-1)", None))
+                    _skip_reason = 'OAK-1' if _oak1_skip_initial_guess else 'seed file exists'
+                    steps.append((f"5. Initial Guess (Skipped — {_skip_reason})", None))
                 steps += [
                     ("6. Run Calibration", [str(dvl / 'calibrate'), '--data_path', output,
                         '--nid_bins', '32', '--nelder_mead_convergence_criteria', '1e-10']),
@@ -2521,6 +2610,20 @@ class FusionCaptureGUI:
     def _cal_superglue(self, weights):
         dvl = pathlib.Path.home() / 'atlas_ws/install/direct_visual_lidar_calibration/lib/direct_visual_lidar_calibration'
         output = str(pathlib.Path.home() / 'atlas_ws/output')
+        # Get cam index for environment variable
+        cam_idx = self._cal_cam_var.get().split('_')[1]
+        hw = self._cal_hw()
+        # Resolve actual slot index from multi_camera.yaml
+        actual_slot_idx = cam_idx
+        try:
+            import yaml as _yaml
+            mc = _yaml.safe_load((self.script_dir / 'config' / 'multi_camera.yaml').read_text())
+            for sk, sc in mc.get('cameras', {}).items():
+                if sc.get('camera_hw', '') == hw:
+                    actual_slot_idx = sk.split('_')[1]
+                    break
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            pass
         import threading as _th
         def _run_sequence():
             import subprocess as _sp
@@ -2532,6 +2635,7 @@ class FusionCaptureGUI:
                 ) if k in os.environ
             }
             _safe_env['PYTHONUNBUFFERED'] = '1'
+            _safe_env['ATLAS_CALIBRATION_CAM_INDEX'] = actual_slot_idx
             _superglue_dir = str(pathlib.Path.home() / 'atlas_ws/SuperGluePretrainedNetwork')
             _existing_pp = _safe_env.get('PYTHONPATH', '')
             _safe_env['PYTHONPATH'] = str(dvl) + ':' + _superglue_dir + (':' + _existing_pp if _existing_pp else '')

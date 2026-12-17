@@ -25,12 +25,12 @@ cameras:
     calibration: calibrations/x3/right/fusion_calibration.yaml
     mounting_orientation:
     - 177.425
-    - 0.438
-    - -119.584
+    - 3
+    - -136
     seed_position:
-    - -2.728
-    - 4.359
-    - -0.502
+    - -4.47
+    - -7.94
+    - 3.95
   cam_2:
     serial: XXXXXXXXXXXXXX
     camera_hw: onex2

@@ -10,20 +10,53 @@
 import json
 import yaml
 import numpy as np
+import sys
+import os
 from pathlib import Path
 from scipy.spatial.transform import Rotation as R
 
 YAML_PATH  = Path.home() / 'atlas_ws/src/atlas-scanner/src/config/fusion_calibration.yaml'
-CALIB_PATH = Path.home() / 'atlas_ws/output/calib.json'
+
+# Determine output directory from command line or environment
+if len(sys.argv) > 1:
+    OUTPUT_DIR = Path(sys.argv[1])
+else:
+    # Default to ~/atlas_ws/output (matches GUI pipeline)
+    OUTPUT_DIR = Path.home() / 'atlas_ws/output'
+
+CALIB_PATH = OUTPUT_DIR / 'calib.json'
 
 import os as _os, glob as _glob
 _src_root = Path(__file__).parent.parent
 
+# Priority 0: Check for seed file first (won't be overwritten by calibration)
+_cam_idx = _os.environ.get('ATLAS_CALIBRATION_CAM_INDEX', '')
+if _cam_idx:
+    try:
+        import yaml as _y
+        _mc_path = _src_root / 'config' / 'multi_camera.yaml'
+        if _mc_path.exists():
+            _mc = _y.safe_load(_mc_path.read_text()) or {}
+            _slot_cfg = _mc.get('cameras', {}).get(f'cam_{_cam_idx}', {})
+            _calib_rel = _slot_cfg.get('calibration', '')
+            if _calib_rel:
+                # Check for seed file first
+                _slot_parts = _calib_rel.split('/')
+                if len(_slot_parts) >= 3:
+                    _hw_name = _slot_parts[1]
+                    _position = _slot_parts[2]
+                    _seed_path = _src_root / 'config' / 'calibrations' / _hw_name / 'seeds' / f'{_position}_seed.yaml'
+                    if _seed_path.exists():
+                        YAML_PATH = _seed_path
+                        _hw = _slot_cfg.get('camera_hw', 'onex2')
+                        print(f'Using {_hw} seed file: {_seed_path}')
+    except (OSError, yaml.YAMLError, KeyError, TypeError, ImportError, json.JSONDecodeError):
+        pass
+
 # Priority 1: per-camera-slot path from multi_camera.yaml (same source as
 # generate_intensity_images.py uses), so the seed and intensity projection
 # are always consistent.
-_cam_idx = _os.environ.get('ATLAS_CALIBRATION_CAM_INDEX', '')
-if _cam_idx:
+if YAML_PATH == Path.home() / 'atlas_ws/src/atlas-scanner/src/config/fusion_calibration.yaml' and _cam_idx:
     try:
         import yaml as _y
         _mc_path = _src_root / 'config' / 'multi_camera.yaml'
@@ -87,8 +120,28 @@ Ti = np.linalg.inv(T)
 q  = R.from_matrix(Ti[:3, :3]).as_quat()  # xyzw
 vec = [float(v) for v in list(Ti[:3, 3]) + list(q)]
 
-with open(CALIB_PATH) as f:
-    d = json.load(f)
+# Load existing calib.json or create a new one
+if CALIB_PATH.exists():
+    with open(CALIB_PATH) as f:
+        d = json.load(f)
+else:
+    # Ensure output directory exists
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    # Create minimal calib.json structure
+    d = {
+        'camera': {
+            'camera_model': 'equirectangular',
+            'distortion_coeffs': [],
+            'intrinsics': [1024, 512]
+        },
+        'meta': {
+            'data_path': str(OUTPUT_DIR)
+        },
+        'results': {}
+    }
+
+# Save seed to a separate key that won't be overwritten by initial_guess_manual
+d['results']['seed_T_lidar_camera'] = vec
 d['results']['init_T_lidar_camera'] = vec
 d['results']['T_lidar_camera']      = vec
 with open(CALIB_PATH, 'w') as f:
