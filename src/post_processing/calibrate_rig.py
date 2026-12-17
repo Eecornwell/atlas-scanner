@@ -1047,60 +1047,21 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
     _write_images_bin(images_bin, images)
     print(f'  Updated images.bin ({len(images)} images)')
 
-    # Update frames.bin: recompute frame pose from the ref-sensor image pose,
-    # accounting for the FULL sensor_from_rig transform (rotation + translation).
-    # COLMAP derives image poses as:  R_img = R_sfr @ R_frame
-    #                                  t_img = R_sfr @ t_frame + t_sfr
-    # So the frame pose is:           R_frame = R_sfr.T @ R_img
-    #                                  t_frame = R_sfr.T @ (t_img - t_sfr)
+    # Rebuild rigs.bin / frames.bin from the corrected poses. Each camera body
+    # got its own correction, so a frame shared by several cameras needs new
+    # sensor_from_rig values: recomputing only the frame pose from one image
+    # left the other cameras' images in that frame at uncorrected poses, and
+    # COLMAP and pycolmap read image poses from the frame and the rig.
     if frames_bin.exists() and rigs_bin.exists():
-        rig_id, ref_sensor_id, non_ref_sensors = _read_rigs_bin(rigs_bin)
-        frames = _read_frames_bin(frames_bin)
-
-        # Build sensor_id -> sfr (7-vector: qw,qx,qy,qz,tx,ty,tz)
-        sid_to_sfr: dict[int, list] = {}
-        for sid, has_pose, sfr in non_ref_sensors:
-            if sfr is not None:
-                sid_to_sfr[sid] = sfr
-        # ref sensor has identity sfr
-        sid_to_sfr[ref_sensor_id] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-
-        # Build img_id -> sensor_id
-        imgid_to_sid: dict[int, int] = {}
-        for _, _, _, data in frames:
-            for st, sid, did in data:
-                imgid_to_sid[did] = sid
-
-        updated_frames = []
-        for fid, rid, pose, data in frames:
-            # Find the ref-sensor image in this frame
-            ref_img_id = next(
-                (did for st, sid, did in data if sid == ref_sensor_id), None)
-            if ref_img_id is None:
-                # Fall back to first image in frame
-                ref_img_id = data[0][2] if data else None
-            if ref_img_id is not None and ref_img_id in images:
-                img = images[ref_img_id]
-                sid = imgid_to_sid.get(ref_img_id, ref_sensor_id)
-                sfr = sid_to_sfr.get(sid, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-                qw_s, qx_s, qy_s, qz_s = sfr[0], sfr[1], sfr[2], sfr[3]
-                tx_s, ty_s, tz_s = sfr[4], sfr[5], sfr[6]
-                R_sfr = Rotation.from_quat([qx_s, qy_s, qz_s, qw_s]).as_matrix()
-                t_sfr = np.array([tx_s, ty_s, tz_s])
-                R_img = _qvec_to_R(img['qvec'])
-                t_img = img['tvec']
-                # Invert: R_frame = R_sfr.T @ R_img
-                #          t_frame = R_sfr.T @ (t_img - t_sfr)
-                R_frame = R_sfr.T @ R_img
-                t_frame = R_sfr.T @ (t_img - t_sfr)
-                q_frame = _R_to_qvec(R_frame)
-                new_pose = [q_frame[0], q_frame[1], q_frame[2], q_frame[3],
-                            t_frame[0], t_frame[1], t_frame[2]]
-            else:
-                new_pose = pose
-            updated_frames.append((fid, rid, new_pose, data))
-        _write_frames_bin(frames_bin, updated_frames)
-        print(f'  Updated frames.bin ({len(updated_frames)} frames, full sfr offset applied)')
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from panorama_sfm_colmap import rewrite_rig_files
+        rig_ok, rig_errors = rewrite_rig_files(sparse_dir, session_path)
+        for _err in rig_errors:
+            print(f'  ✗ {_err}')
+        if not rig_ok:
+            print('  ✗ The rebuilt rig does not reproduce the corrected poses')
+            return False
+        print('  Rebuilt rigs.bin and frames.bin from the corrected poses')
 
     # Write report
     report = {

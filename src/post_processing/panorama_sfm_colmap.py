@@ -1290,6 +1290,236 @@ def write_init_model_bin(colmap_dir, panoramas):
 
 
 
+# Rig frames of a multi-camera export (write_rig_bin). At a stop the cameras
+# fire one after another, each into its own fusion_scan_* folder with its own
+# LiDAR pose. COLMAP and pycolmap derive every image's pose from its frame
+# (sensor_from_rig * rig_from_world), so a capture only joins the frame of
+# another camera if the rig then reproduces its pose within these limits;
+# otherwise it gets a frame of its own and keeps its pose exactly.
+FRAME_POS_TOL_M = 0.005
+FRAME_ROT_TOL_DEG = 0.1
+# Log only: a capture this close to a frame of another camera is reported as
+# "same stop, different pose" (e.g. the robot was still settling).
+STOP_POS_TOL_M = 0.05
+STOP_ROT_TOL_DEG = 3.0
+
+
+def _rigid_compose(a, b):
+    """a_from_b, b_from_c -> a_from_c for (R, t) pairs (x' = R x + t)."""
+    return a[0] @ b[0], a[0] @ b[1] + a[1]
+
+
+def _rigid_inv(a):
+    return a[0].T, -a[0].T @ a[1]
+
+
+def _pose7_to_rt(p):
+    qw, qx, qy, qz, tx, ty, tz = p
+    return R.from_quat([qx, qy, qz, qw]).as_matrix(), np.array([tx, ty, tz], dtype=float)
+
+
+def _rt_to_pose7(rt):
+    q = R.from_matrix(rt[0]).as_quat()  # xyzw
+    if q[3] < 0:
+        q = -q
+    t = rt[1]
+    return (float(q[3]), float(q[0]), float(q[1]), float(q[2]),
+            float(t[0]), float(t[1]), float(t[2]))
+
+
+def _rot_deg(Ra, Rb):
+    return float(np.degrees(np.linalg.norm(R.from_matrix(Ra @ Rb.T).as_rotvec())))
+
+
+def _pano_number(name):
+    """face_00_cam0/pano_012.jpg -> 12, or -1."""
+    try:
+        return int(name.split('pano_')[1].split('.')[0])
+    except (IndexError, ValueError):
+        return -1
+
+
+def _robust_mean_rt(rts):
+    """Mean of rigid transforms: rotation mean after one outlier pass, median
+    translation. Returns ((R, t), spread_deg of the kept ones, n_kept)."""
+    rots = R.from_matrix(np.array([r for r, _ in rts]))
+    dev = np.degrees((rots * rots.mean().inv()).magnitude())
+    keep = np.flatnonzero(dev <= max(0.5, 3.0 * float(np.median(dev))))
+    mean = rots[keep].mean()
+    t = np.median(np.array([t for _, t in rts])[keep], axis=0)
+    spread = float(np.degrees((rots[keep] * mean.inv()).magnitude()).max())
+    return (mean.as_matrix(), t), spread, len(keep)
+
+
+def _build_unified_rig(img_name_to_id, img_id_to_pose, sf_to_cam_id, panoramas,
+                       mounting_body_from_lidar):
+    """One rig for all cameras of a multi-camera export, consistent with the
+    image poses.
+
+    A capture is one camera body at one scan: all faces of one ERP, or one
+    OAK-1 image. Its body pose comes from images.bin (any face gives the same).
+    Each body's offset to the rig (body_from_rig) is taken from the data: the
+    image poses are LiDAR pose x calibration, so body_from_lidar is the same for
+    every capture of a body; it is averaged over them and chained through the
+    reference body's. (mounting_body_from_lidar(body) is the fallback for a
+    body with no LiDAR pose.) Each capture then implies a rig pose, and
+    captures of different bodies whose implied rig poses agree within
+    FRAME_POS_TOL_M / FRAME_ROT_TOL_DEG share a frame; the rest get their own.
+    Grouping by pano number broke whenever the capture order differed (frames
+    mixed stops and pycolmap read the images up to 1 m / 50 deg off).
+
+    Returns (ref_sensor_id, sensors, frames, poses, report): sensors as
+    [(sensor_id, is_ref, sfr7 | None)], frames as [(rig_from_world7,
+    [(sensor_id, image_id)])], poses {image_id: pose7} as the rig gives them.
+    """
+    import re as _re
+    oak_sf = 'face_oak1'
+
+    def _geom(sf):
+        if sf == oak_sf:
+            return 'oak1', np.eye(3)
+        m = _re.fullmatch(r'face_(\d+)(?:_cam(\d+))?', sf)
+        if m and int(m.group(1)) < NUM_FACES:
+            return f'cam{m.group(2) or 0}', FACES_CAM_FROM_PANO[int(m.group(1))]
+        return sf, np.eye(3)  # unknown folder: its own body, no face rotation
+
+    scan_of = {}
+    for p in panoramas or []:
+        for t in p.get('tiles', []):
+            scan_of[t['rel_path']] = p.get('scan_dir')
+    lidar_cache = {}
+
+    def _world_from_lidar(scan_dir):
+        if scan_dir is None:
+            return None
+        if scan_dir not in lidar_cache:
+            pose = _load_pose(Path(scan_dir), np.eye(4))  # LiDAR body, COLMAP world
+            lidar_cache[scan_dir] = None if pose is None else (pose[1], pose[0])
+        return lidar_cache[scan_dir]
+
+    geom = {sf: _geom(sf) for sf in sf_to_cam_id}
+    captures = {}
+    for name, iid in sorted(img_name_to_id.items()):
+        sf = name.split('/')[0]
+        if sf not in geom or iid not in img_id_to_pose:
+            continue
+        body, F = geom[sf]
+        pn = _pano_number(name)
+        cap = captures.setdefault((body, pn if pn >= 0 else name),
+                                  {'body': body, 'sort': (pn, name), 'images': {}})
+        cap['images'][sf] = iid
+        if 'body_from_world' not in cap:
+            Rt, tt = _pose7_to_rt(img_id_to_pose[iid])
+            cap['body_from_world'] = (F.T @ Rt, F.T @ tt)
+            wfl = _world_from_lidar(scan_of.get(name))
+            if wfl is not None:
+                cap['body_from_lidar'] = _rigid_compose(cap['body_from_world'], wfl)
+    if not captures:
+        return None
+
+    bodies = sorted({c['body'] for c in captures.values()})
+    report = {'bodies': {}}
+    body_from_lidar = {}
+    for b in bodies:
+        rts = [c['body_from_lidar'] for c in captures.values()
+               if c['body'] == b and 'body_from_lidar' in c]
+        if rts:
+            body_from_lidar[b], spread, n_kept = _robust_mean_rt(rts)
+            report['bodies'][b] = {'captures': sum(c['body'] == b for c in captures.values()),
+                                   'calibration_spread_deg': spread, 'from_lidar': n_kept}
+        else:
+            fb = mounting_body_from_lidar(b)
+            if fb is not None:
+                body_from_lidar[b] = fb
+            report['bodies'][b] = {'captures': sum(c['body'] == b for c in captures.values()),
+                                   'calibration_spread_deg': None, 'from_lidar': 0}
+
+    # Reference sensor: the OAK-1 when present (as on mobile, where the iPhone is
+    # the reference), else the front face of the lowest-numbered 360 camera.
+    if oak_sf in geom and 'oak1' in bodies:
+        ref_sf = oak_sf
+    else:
+        cams = sorted((b for b in bodies if _re.fullmatch(r'cam\d+', b)),
+                      key=lambda b: int(b[3:])) or bodies
+        ref_body = cams[0]
+        body_sfs = sorted(sf for sf in geom if geom[sf][0] == ref_body)
+        ref_sf = next((sf for sf in body_sfs
+                       if np.allclose(geom[sf][1], FACES_CAM_FROM_PANO[REF_FACE])), body_sfs[0])
+    ref_body, F_ref = geom[ref_sf]
+    ref_body_from_rig = (F_ref.T, np.zeros(3))
+    body_from_rig = {ref_body: ref_body_from_rig}
+    # Bodies whose offset to the rig is known; only these share frames.
+    calibrated = {ref_body}
+    if ref_body in body_from_lidar:
+        rig_from_lidar = _rigid_compose(_rigid_inv(ref_body_from_rig), body_from_lidar[ref_body])
+        for b, bfl in body_from_lidar.items():
+            if b != ref_body:
+                body_from_rig[b] = _rigid_compose(bfl, _rigid_inv(rig_from_lidar))
+                calibrated.add(b)
+    for b in bodies:
+        body_from_rig.setdefault(b, (np.eye(3), np.zeros(3)))  # own frames only
+
+    # Frames: reference-body captures first so they anchor the shared frames.
+    frames = []
+    same_stop = {}
+    order = sorted(captures.values(), key=lambda c: (c['body'] != ref_body, c['body'], c['sort']))
+    for cap in order:
+        b = cap['body']
+        rfw = _rigid_compose(_rigid_inv(body_from_rig[b]), cap['body_from_world'])
+        centre = -rfw[0].T @ rfw[1]
+        best, near = None, None
+        for fr in frames:
+            if b in fr['bodies']:
+                continue
+            d = float(np.linalg.norm(centre - fr['centre']))
+            if d > STOP_POS_TOL_M:
+                continue
+            a = _rot_deg(rfw[0], fr['rfw'][0])
+            if a > STOP_ROT_TOL_DEG:
+                continue
+            if d <= FRAME_POS_TOL_M and a <= FRAME_ROT_TOL_DEG and \
+                    b in calibrated and fr['bodies'] <= calibrated:
+                if best is None or d < best[0]:
+                    best = (d, fr)
+            elif near is None or d < near[0]:
+                near = (d, a)
+        if best is not None:
+            best[1]['bodies'].add(b)
+            best[1]['captures'].append(cap)
+        else:
+            frames.append({'rfw': rfw, 'centre': centre, 'bodies': {b}, 'captures': [cap]})
+            if near is not None:
+                same_stop.setdefault(b, []).append(near)
+
+    sfr = {sf: _rigid_compose((F, np.zeros(3)), body_from_rig[body])
+           for sf, (body, F) in geom.items()}
+    sensors = [(sf_to_cam_id[ref_sf], True, None)]
+    for sf in sorted(geom, key=lambda s: (geom[s][0], s)):
+        if sf != ref_sf:
+            sensors.append((sf_to_cam_id[sf], False, list(_rt_to_pose7(sfr[sf]))))
+    out_frames, poses = [], {}
+    for fr in frames:
+        tiles = []
+        for cap in fr['captures']:
+            for sf, iid in sorted(cap['images'].items()):
+                tiles.append((sf_to_cam_id[sf], iid))
+                poses[iid] = _rt_to_pose7(_rigid_compose(sfr[sf], fr['rfw']))
+        out_frames.append((_rt_to_pose7(fr['rfw']), tiles))
+
+    for b in bodies:
+        info = report['bodies'][b]
+        info['shared_frame'] = sum(1 for fr in frames for c in fr['captures']
+                                   if c['body'] == b and len(fr['bodies']) > 1)
+        devs = same_stop.get(b, [])
+        info['same_stop_other_pose'] = len(devs)
+        if devs:
+            info['same_stop_max_cm'] = max(d for d, _ in devs) * 100
+            info['same_stop_max_deg'] = max(a for _, a in devs)
+    report['ref_sensor'] = ref_sf
+    report['frames'] = len(frames)
+    return sf_to_cam_id[ref_sf], sensors, out_frames, poses, report
+
+
 def write_rig_bin(output_dir, db_path, panoramas, session_path=None):
     """Write rigs.bin and frames.bin from images.bin poses.
 
@@ -3184,8 +3414,38 @@ def run_pipeline(session_dir, exhaustive=True, bundle_adjustment=False,
             ba_success = _run_rig_bundle_adjustment(colmap_dir, db_path, rig_config_path, output_dir,
                                                     session_path=session_path)
 
-        print(f"\n✓ Reconstruction complete: {output_dir}")
+    # ── Export verification, before zipping ──────────────────────────────────────
+    # pycolmap and COLMAP derive every image's pose from its frame and the rig
+    # (sensor_from_rig * rig_from_world), not from images.bin, so a frame that
+    # does not reproduce images.bin trains with wrong poses. write_rig_bin builds
+    # the rig from the image poses and writes images.bin from the rig, so any
+    # mismatch is a bug: fail instead of zipping a model with broken poses.
+    print("\nVerifying export...")
+    export_ok, export_errors = _verify_export(output_dir)
+    if not export_ok:
+        for err in export_errors:
+            print(f"  ✗ {err}")
+        print("\n⚠ Export verification FAILED — colmap.zip not written")
+        return False
+    print("✓ Export verification passed: every image has a frame and the rig reproduces its pose")
 
+    print("\nCreating colmap.zip...")
+    import zipfile COLMAP derive every image's pose from its frame and the rig
+    # (sensor_from_rig * rig_from_world), not from images.bin, so a frame that
+    # does not reproduce images.bin trains with wrong poses. write_rig_bin builds
+    # the rig from the image poses and writes images.bin from the rig, so any
+    # mismatch is a bug: fail instead of zipping a model with broken poses.
+    print("\nVerifying export...")
+    export_ok, export_errors = _verify_export(output_dir)
+    if not export_ok:
+        for err in export_errors:
+            print(f"  ✗ {err}")
+        print("\n⚠ Export verification FAILED — colmap.zip not written")
+        return False
+    print("✓ Export verification passed: every image has a frame and the rig reproduces its pose")
+
+    print("\nCreating colmap.zip...")
+    import zipfile
     # ── Shared: pose_source marker (written before rig files so calibrate_rig.py
     # can detect the session type even if rig writing fails)
     # Also record BA result so downstream tools know if poses were refined
@@ -3195,29 +3455,9 @@ def run_pipeline(session_dir, exhaustive=True, bundle_adjustment=False,
     if not poses_only and bundle_adjustment:
         pose_source_data['bundle_adjustment'] = 'success' if ba_success else 'failed'
     with open(colmap_dir / 'pose_source.json', 'w') as _psf:
-        json.dump(pose_source_data, _psf)
+    print(f"✓ colmap.zip: {zip_path}")
 
-    # ── Shared: PLY export ───────────────────────────────────────────────────────────
-    # model_converter must run before write_rig_bin: COLMAP 3.14 crashes when
-    # reading rigs.bin + frames.bin during PLY export (ReadImagesBinary hits
-    # _Map_base::at on the rig sensor map). Write rig files after PLY export.
-    ply_out = colmap_dir / 'sparse' / 'reconstructed.ply'
-    subprocess.run([
-        'colmap', 'model_converter',
-        '--input_path', str(output_dir),
-        '--output_path', str(ply_out),
-        '--output_type', 'PLY',
-    ])
-    if ply_out.exists():
-        print(f"✓ Exported PLY: {ply_out}")
-
-    # Write rig files after model_converter
-    print("  Writing rig files (rigs.bin, frames.bin)...")
-    write_rig_bin(output_dir, db_path, panoramas, session_path=session_path)
-
-    print("  Building per-scan LiDAR cloud for points3D...")
-    import open3d as o3d
-    all_lidar_pts  = []
+    return Truets  = []
     all_lidar_cols = []
     scan_dirs_map  = {int(d.name.split('_')[-1]): d
                       for d in sorted(session_path.glob('fusion_scan_*'))

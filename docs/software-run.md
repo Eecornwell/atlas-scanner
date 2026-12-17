@@ -256,6 +256,8 @@ python3 panorama_sfm_colmap.py $SESSION
 
 By default this builds the model from the LiDAR poses alone, with no feature matching. ERP images are cut into six 90° cube-face tiles (SIMPLE_PINHOLE, one camera per face folder). The two stitch seams, at yaw ±90° where the X5's lenses meet, are masked out, and single-fisheye sessions keep the five faces that see the back lens. OAK-1 images are added as PINHOLE images. Each image's pose comes from its scan's LiDAR pose and camera calibration, and points3D holds the coloured LiDAR points.
 
+Multi-camera sessions (X5, X3, OAK-1) are written as one COLMAP rig, with the OAK-1 as the reference sensor when present. Each camera's offset to the rig comes from the image poses (that is, from its calibration). The cameras of a stop share a rig frame only when the rig reproduces each of their poses to 5 mm and 0.1°; a shot taken after the robot moved, even slightly, keeps a frame of its own. COLMAP and pycolmap compute every image's pose from its frame and the rig, so the export fails, and `colmap.zip` is not written, if any image's rig pose differs from `images.bin`. The log lists, per camera, how many shots share a frame and how far the others are from the stop pose.
+
 Images are JPEG (quality 100, no chroma subsampling) with the capture settings in EXIF: exposure time, f-number, ISO and exposure bias from the X5's `.insp`, and exposure time and ISO from the `oak1_<time>_exposure.yaml` that `oak1_capture.py` writes next to each OAK-1 image. Masks are `colmap/masks/<image name>.png`. Depth images are 16-bit PNGs in `colmap/depth_images/`, named after the image (`face_01/pano_001.png`). Scans marked `.blur_skip`, `.corrupt_bag` or `.slam_diverged` are left out.
 
 Optional flags:
@@ -265,7 +267,7 @@ python3 panorama_sfm_colmap.py $SESSION --sfm --exhaustive       # exhaustive ma
 python3 panorama_sfm_colmap.py $SESSION --lidar-voxel-size 0.02  # voxel size for the LiDAR points, metres
 ```
 
-Bundle adjustment is off by default. Turn it on with `--bundle-adjustment`, with `COLMAP_BUNDLE_ADJUSTMENT=true` (or `--bundle-adjustment`) in `atlas_fusion_capture.sh`, or with the *Bundle adjustment* checkbox in the GUI. It needs feature tracks, so it also turns on `--sfm`. The tiles of each panorama stay a rig with fixed face rotations and intrinsics: COLMAP refines one pose per panorama and the triangulated points, and the log prints how far the poses moved. If COLMAP fails, the LiDAR poses are kept.
+Bundle adjustment is off by default. Turn it on with `--bundle-adjustment`, with `COLMAP_BUNDLE_ADJUSTMENT=true` (or `--bundle-adjustment`) in `atlas_fusion_capture.sh`, or with the *Bundle adjustment* checkbox in the GUI. It needs feature tracks, so it also turns on `--sfm`. The tiles of each panorama stay a rig with fixed face rotations and intrinsics: COLMAP refines one pose per panorama and the triangulated points, and the log prints how far the poses moved. If COLMAP fails, or the result moves an image more than 10 cm from its LiDAR position or changes the path length by more than 1%, the LiDAR poses are kept, and `colmap/pose_source.json` records the reason in `bundle_adjustment_reason`.
 
 ### Run synchronization benchmark on a session
 ```bash
