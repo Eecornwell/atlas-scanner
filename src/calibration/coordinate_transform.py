@@ -150,7 +150,7 @@ def calibration_transform(root_path, use_existing=False, camera_hw='onex2'):
     print(f"\nRotation (euler XYZ): [{euler_xyz[0]:.6f}, {euler_xyz[1]:.6f}, {euler_xyz[2]:.6f}]")
     print(f"Translation: [{t_camera_lidar[0]:.6f}, {t_camera_lidar[1]:.6f}, {t_camera_lidar[2]:.6f}]")
     
-    # Load existing config to preserve manual adjustments
+    # Load existing config to keep its other settings (flip, azimuth, skip_rate)
     existing_config = {}
     if config_path.exists():
         try:
@@ -165,17 +165,17 @@ def calibration_transform(root_path, use_existing=False, camera_hw='onex2'):
     erp_width, erp_height = _camera_hw_erp_dims(root_path, camera_hw)
 
     # Create config with DIRECT values (no complex transformations).
-    # Fold any existing manual_*_adjustment into the main offsets and reset
-    # them to zero — this ensures the saved values are the true effective
-    # calibration and manual tweaks are never silently dropped by loaders
-    # that only read *_offset.
-    _manual_roll  = existing_config.get('manual_roll_adjustment',  0.0)
-    _manual_pitch = existing_config.get('manual_pitch_adjustment', 0.0)
-    _manual_yaw   = existing_config.get('manual_yaw_adjustment',   0.0)
+    # The calibration result is the full rotation: the optimiser refines the
+    # whole T_lidar_camera from the seed seed_calib.py wrote, and that seed
+    # already includes the manual_*_adjustment of the file it came from.
+    # Adding the manual adjustments of config/fusion_calibration.yaml on top
+    # counted them twice, or added another camera's: that file is a copy of
+    # whichever slot the last capture loaded (an X5 capture leaves the X5's
+    # adjustments there).
     config = {
-        'roll_offset':  float(euler_xyz[0]) + _manual_roll,
-        'pitch_offset': float(euler_xyz[1]) + _manual_pitch,
-        'yaw_offset':   float(euler_xyz[2]) + _manual_yaw,
+        'roll_offset':  float(euler_xyz[0]),
+        'pitch_offset': float(euler_xyz[1]),
+        'yaw_offset':   float(euler_xyz[2]),
         'manual_roll_adjustment':  0.0,
         'manual_pitch_adjustment': 0.0,
         'manual_yaw_adjustment':   0.0,

@@ -101,23 +101,17 @@ def _load_calibration(session_path=None):
     return T
 
 
-def _load_calibration_for_scan(scan_dir, session_path):
-    """Load per-camera T_camera_lidar for a specific scan using .cam_index."""
+def _calibration_key_for_scan(scan_dir, session_path):
+    """Return (camera_hw, cam_index) of the calibration a scan's poses use:
+    the session's camera in a single-camera session; in a multi-camera
+    session, the camera of the multi_camera.yaml slot that .cam_index
+    resolves to (by serial when it has one)."""
     import sys as _sys
     _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from camera_hw import (camera_hw_for_session, load_calibration_transform,
-                           cam_index_for_scan)
+    from camera_hw import camera_hw_for_session, cam_index_for_scan
     session_hw = camera_hw_for_session(session_path)
     cam_idx = cam_index_for_scan(scan_dir)
-
-    ci_path = scan_dir / '.cam_index'
     hw = session_hw
-    ci_has_serial = False
-    try:
-        parts = ci_path.read_text().strip().split()
-        ci_has_serial = len(parts) >= 2
-    except OSError:
-        pass
 
     mc_path = Path(__file__).resolve().parent.parent / 'config' / 'multi_camera.yaml'
     if mc_path.exists():
@@ -141,13 +135,22 @@ def _load_calibration_for_scan(scan_dir, session_path):
                     hw = slot_hw
         except (OSError, KeyError, TypeError, ImportError):
             pass
+    return hw, cam_idx
 
+
+def _load_calibration_for_scan(scan_dir, session_path):
+    """Load per-camera T_camera_lidar for a specific scan using .cam_index."""
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from camera_hw import load_calibration_transform
+    hw, cam_idx = _calibration_key_for_scan(scan_dir, session_path)
     T, _ = load_calibration_transform(hw, cam_idx)
     return T
 
 
-def _load_pose(scan_dir, T_camera_lidar):
-    """Return (camera_center_colmap [3], R_c2w_colmap [3x3], R_c2w_ros [3x3]) or None."""
+def _lidar_pose_for_scan(scan_dir):
+    """Return (position [3], R_lidar_to_world [3x3]) in the ROS world frame
+    for a scan, from trajectory_icp_refined.json or trajectory.json, or None."""
     traj_file = scan_dir / 'trajectory_icp_refined.json'
     if not traj_file.exists():
         traj_file = scan_dir / 'trajectory.json'
@@ -192,8 +195,16 @@ def _load_pose(scan_dir, T_camera_lidar):
     pos = np.array([lp['position']['x'], lp['position']['y'], lp['position']['z']])
     q_xyzw = [lp['orientation']['x'], lp['orientation']['y'],
                lp['orientation']['z'], lp['orientation']['w']]
+    return pos, R.from_quat(q_xyzw).as_matrix()
+
+
+def _load_pose(scan_dir, T_camera_lidar):
+    """Return (camera_center_colmap [3], R_c2w_colmap [3x3], R_c2w_ros [3x3]) or None."""
+    lidar = _lidar_pose_for_scan(scan_dir)
+    if lidar is None:
+        return None
+    pos, R_lidar_w = lidar
     T_lidar_camera = np.linalg.inv(T_camera_lidar)
-    R_lidar_w = R.from_quat(q_xyzw).as_matrix()
     R_c2w_ros = R_lidar_w @ T_lidar_camera[:3, :3]
     C_ros = pos + R_lidar_w @ T_lidar_camera[:3, 3]
     return R_ROS2COLMAP @ C_ros, R_ROS2COLMAP @ R_c2w_ros, R_c2w_ros
@@ -927,8 +938,17 @@ def write_rig_config(colmap_dir, panoramas):
     _subfolder_f_px: dict[str, float] = {}
     _subfolder_cx: dict[str, float] = {}
     _subfolder_cy: dict[str, float] = {}
+    # Pinhole images (OAK-1) keep their own intrinsics. rig_configurator writes
+    # these camera_params into the database; with the tile defaults below an
+    # OAK-1-only session got cx = cy = width / 2 (960, 960 on 1920x1080 images,
+    # ~400 px off) and fx = fy.
+    _subfolder_pinhole: dict[str, list] = {}
     for _p in panoramas:
         if 'cx' in _p:
+            for _t in _p.get('tiles', []):
+                _subfolder_pinhole.setdefault(
+                    _t['rel_path'].split('/')[0],
+                    [_p.get('fx', _p['f_px']), _p.get('fy', _p['f_px']), _p['cx'], _p['cy']])
             continue
         for _t in _p.get('tiles', []):
             _sf = _t['rel_path'].split('/')[0]
@@ -1027,7 +1047,7 @@ def write_rig_config(colmap_dir, panoramas):
             entry = {
                 "image_prefix": f"{subfolder}/",
                 "camera_model_name": "PINHOLE",
-                "camera_params": [_fp, _fp, _cx, _cy],
+                "camera_params": _subfolder_pinhole.get(subfolder, [_fp, _fp, _cx, _cy]),
             }
             if subfolder == ref_subfolder:
                 entry["ref_sensor"] = True
@@ -1107,7 +1127,7 @@ def write_rig_config(colmap_dir, panoramas):
             return {
                 "image_prefix": f"{subfolder}/",
                 "camera_model_name": "PINHOLE",
-                "camera_params": [_fp, _fp, _cx, _cy],
+                "camera_params": _subfolder_pinhole.get(subfolder, [_fp, _fp, _cx, _cy]),
                 "cam_from_rig_rotation": [q[3], q[0], q[1], q[2]],
                 "cam_from_rig_translation": [t_face[0], t_face[1], t_face[2]],
             }
@@ -1128,7 +1148,7 @@ def write_rig_config(colmap_dir, panoramas):
             entry = {
                 "image_prefix": f"{subfolder}/",
                 "camera_model_name": "PINHOLE",
-                "camera_params": [_fp, _fp, _cx, _cy],
+                "camera_params": _subfolder_pinhole.get(subfolder, [_fp, _fp, _cx, _cy]),
             }
             if subfolder == ref_subfolder:
                 entry["ref_sensor"] = True
@@ -1169,7 +1189,7 @@ def write_rig_config(colmap_dir, panoramas):
                 cameras.append({
                     "image_prefix": f"{subfolder}/",
                     "camera_model_name": "PINHOLE",
-                    "camera_params": [_fp, _fp, _cx, _cy],
+                    "camera_params": _subfolder_pinhole.get(subfolder, [_fp, _fp, _cx, _cy]),
                     "cam_from_rig_rotation": [q[3], q[0], q[1], q[2]],
                     "cam_from_rig_translation": [t_face[0], t_face[1], t_face[2]],
                 })
@@ -1947,6 +1967,35 @@ def rewrite_rig_files(sparse_dir, session_path):
     return _verify_export(sparse_dir)
 
 
+
+def write_colmap_zip(session_path):
+    """Write <session>/colmap.zip from <session>/colmap/, leaving out what
+    training doesn't use: face_erp_slice/ (matching images), init_sparse/
+    (superseded by sparse/0), database.db, calibrate_rig.py's baseline copy
+    images_pipeline.bin, and *.ply point clouds. Written to a temporary file
+    first, so an interrupted run never leaves a truncated zip. calibrate_rig.py
+    calls this again after correcting the poses."""
+    import zipfile
+    session_path = Path(session_path)
+    colmap_dir = session_path / 'colmap'
+    zip_path = session_path / 'colmap.zip'
+    tmp_path = zip_path.with_name(zip_path.name + '.tmp')
+    print("\nCreating colmap.zip...")
+    excludes = {'database.db', 'images_pipeline.bin', 'points3D_before_ba.bin'}
+    exclude_dirs = {'face_erp_slice', 'init_sparse'}
+    with zipfile.ZipFile(str(tmp_path), 'w', zipfile.ZIP_DEFLATED) as zf:
+        for f in sorted(colmap_dir.rglob('*')):
+            if not f.is_file() or f.name in excludes or f.suffix.lower() == '.ply':
+                continue
+            rel = f.relative_to(session_path)
+            if any(p in exclude_dirs for p in rel.parts):
+                continue
+            zf.write(f, rel)
+    os.replace(tmp_path, zip_path)
+    print(f"✓ colmap.zip: {zip_path}")
+    return zip_path
+
+
 def _filter_sfm_to_lidar_extents(sfm_pts, lidar_pts, padding=0.5):
     """Remove SfM points outside the LiDAR AABB expanded by padding metres."""
     mn = lidar_pts.min(axis=0) - padding
@@ -2532,119 +2581,122 @@ def _colmap_has_option(command, option):
 
 def _load_lidar_centers_for_model(output_dir, session_path):
     """Return {image_name: center_colmap} for all images in output_dir/images.bin
-    using LiDAR trajectory + calibration.  Used to validate BA output."""
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from camera_hw import load_calibration_transform, cam_index_for_scan
+    using LiDAR trajectory + calibration. Used for the BA position priors and
+    to validate the BA output.
 
+    Takes each scan's calibration from _load_calibration_for_scan, as the image
+    poses do. Reading the camera from the folder name instead sent the
+    face_NN folders of single-camera sessions (no _camN suffix) to cam_0: an
+    X3-only or OAK-1-only session got the X5's lever arm, 26 cm away from
+    the X3's."""
     scan_dirs = {int(d.name.split('_')[-1]): d
                  for d in sorted(session_path.glob('fusion_scan_*'))
                  if d.is_dir()}
-
-    _T_cache: dict = {}
-
-    def _get_T(hw, ci):
-        key = (hw, ci)
-        if key not in _T_cache:
-            try:
-                T, _ = load_calibration_transform(hw, ci)
-                _T_cache[key] = T
-            except Exception:
-                _T_cache[key] = np.eye(4)
-        return _T_cache[key]
-
-    def _hw_for_subfolder(sf):
-        ci = 0
-        if '_cam' in sf:
-            try:
-                ci = int(sf.split('_cam')[-1])
-            except ValueError:
-                pass
-        if sf.startswith('face_oak1'):
-            return 'oak1', 3
-        mc_path = Path(__file__).resolve().parent.parent / 'config' / 'multi_camera.yaml'
-        if mc_path.exists():
-            try:
-                mc = yaml.safe_load(mc_path.read_text()) or {}
-                hw = mc.get('cameras', {}).get(f'cam_{ci}', {}).get('camera_hw', 'x5')
-                return hw, ci
-            except Exception:
-                pass
-        return 'x5', ci
-
+    T_by_scan: dict = {}
     lidar_centers: dict[str, np.ndarray] = {}
-    with open(output_dir / 'images.bin', 'rb') as f:
-        n = struct.unpack('Q', f.read(8))[0]
-        for _ in range(n):
-            f.read(4)  # img_id
-            f.read(32 + 24 + 4)  # qvec, tvec, cam_id
-            name = b''
-            while True:
-                c = f.read(1)
-                if c in (b'\x00', b''): break
-                name += c
-            npts = struct.unpack('Q', f.read(8))[0]
-            f.seek(npts * 24, 1)
-            name_s = name.decode()
-            try:
-                pano_num = int(name_s.split('pano_')[1].split('.')[0])
-            except (IndexError, ValueError):
-                continue
-            scan_dir = scan_dirs.get(pano_num)
-            if scan_dir is None:
-                continue
-            traj_f = scan_dir / 'trajectory_icp_refined.json'
-            if not traj_f.exists():
-                traj_f = scan_dir / 'trajectory.json'
-            if not traj_f.exists():
-                continue
-            try:
-                traj = json.loads(traj_f.read_text())
-                lp = traj['current_pose']['lidar_pose']
-                pos = np.array([lp['position']['x'], lp['position']['y'], lp['position']['z']])
-                q_xyzw = [lp['orientation']['x'], lp['orientation']['y'],
-                          lp['orientation']['z'], lp['orientation']['w']]
-                R_lidar_w = R.from_quat(q_xyzw).as_matrix()
-                sf = name_s.split('/')[0]
-                hw, ci = _hw_for_subfolder(sf)
-                T = _get_T(hw, ci)
-                T_lc = np.linalg.inv(T)
-                C_ros = pos + R_lidar_w @ T_lc[:3, 3]
-                lidar_centers[name_s] = R_ROS2COLMAP @ C_ros
-            except (KeyError, TypeError, json.JSONDecodeError):
-                continue
+    for name in _read_image_poses(output_dir / 'images.bin'):
+        scan_dir = scan_dirs.get(_pano_number(name))
+        if scan_dir is None:
+            continue
+        lidar = _lidar_pose_for_scan(scan_dir)
+        if lidar is None:
+            continue
+        if scan_dir not in T_by_scan:
+            T_by_scan[scan_dir] = _load_calibration_for_scan(scan_dir, session_path)
+        pos, R_lidar_w = lidar
+        T_lc = np.linalg.inv(T_by_scan[scan_dir])
+        lidar_centers[name] = R_ROS2COLMAP @ (pos + R_lidar_w @ T_lc[:3, 3])
     return lidar_centers
 
 
-def _check_ba_against_lidar(after_poses, lidar_centers,
-                             max_shift_m=0.10, max_scale_err=0.01):
-    """Return (ok, median_shift_m, scale_ratio, max_shift_m) comparing BA output to LiDAR.
+def _align_ba_to_lidar(after_poses, before_poses, lidar_centers,
+                       max_median_m=0.05, max_p95_m=0.10, scale_range=(0.8, 1.25)):
+    """Align a bundle-adjusted model to the LiDAR and say whether it is good.
 
-    Scale is estimated as the ratio of path lengths (BA / LiDAR) using the
-    ordered sequence of camera centers.  A ratio outside [1-max_scale_err,
-    1+max_scale_err] means the BA drifted in scale.
-    Per-image shift > max_shift_m also fails the check.
-    """
-    common = [n for n in after_poses if n in lidar_centers]
+    COLMAP's bundle_adjuster fixes the gauge on its own (and builds without
+    position priors leave the model free), so the result can come back shifted,
+    turned and scaled as a whole; comparing raw centres rejected every run
+    (path-length "scales" of 0.87 to 1.22 in tests, and a path that loses its
+    jitter gets shorter without any scale change). The rotation comes from the
+    camera orientations (mean of R_before^T R_after; robust to straight paths),
+    then scale and shift from the camera centres. The model is accepted when
+    the remaining distances to the LiDAR centres are small.
+
+    Returns None (too few images) or a dict: ok, scale, R, t (x_lidar =
+    scale * R @ x_ba + t), turn_deg, median / p95 / max residual (m), n."""
+    common = sorted(n for n in after_poses if n in lidar_centers and n in before_poses)
     if len(common) < 3:
-        return True, 0.0, 1.0, 0.0  # not enough data — don't block
+        return None
+    Rw = R.from_matrix(np.array([before_poses[n][0].T @ after_poses[n][0]
+                                 for n in common])).mean().as_matrix()
+    ba = np.array([-after_poses[n][0].T @ after_poses[n][1] for n in common])
+    lid = np.array([lidar_centers[n] for n in common])
+    a = (Rw @ (ba - ba.mean(axis=0)).T).T
+    b = lid - lid.mean(axis=0)
+    den = float((a * a).sum())
+    s = float((a * b).sum() / den) if den > 1e-12 else 1.0
+    t = lid.mean(axis=0) - s * Rw @ ba.mean(axis=0)
+    res = np.linalg.norm(s * (Rw @ ba.T).T + t - lid, axis=1)
+    med, p95 = float(np.median(res)), float(np.percentile(res, 95))
+    ok = med <= max_median_m and p95 <= max_p95_m and scale_range[0] <= s <= scale_range[1]
+    return {'ok': bool(ok), 'scale': s, 'R': Rw, 't': t,
+            'turn_deg': float(np.degrees(np.linalg.norm(R.from_matrix(Rw).as_rotvec()))),
+            'median': med, 'p95': p95, 'max': float(res.max()), 'n': len(common)}
 
-    shifts = np.array([
-        np.linalg.norm(-after_poses[n][0].T @ after_poses[n][1] - lidar_centers[n])
-        for n in common
-    ])
-    median_shift = float(np.median(shifts))
-    max_shift = float(shifts.max())
 
-    # Path-length scale ratio
-    ba_centers  = np.array([-after_poses[n][0].T @ after_poses[n][1] for n in common])
-    lid_centers = np.array([lidar_centers[n] for n in common])
-    ba_path  = float(np.linalg.norm(np.diff(ba_centers,  axis=0), axis=1).sum())
-    lid_path = float(np.linalg.norm(np.diff(lid_centers, axis=0), axis=1).sum())
-    scale = ba_path / lid_path if lid_path > 1e-6 else 1.0
-
-    ok = (max_shift <= max_shift_m) and (abs(scale - 1.0) <= max_scale_err)
-    return ok, median_shift, scale, max_shift
+def _apply_sim3_to_model(model_dir, s, Rw, t):
+    """x_new = s * Rw @ x + t for every camera centre and 3D point of the
+    binary model in model_dir (camera rotations become R_w2c @ Rw.T). Drops
+    rigs.bin / frames.bin: their poses would no longer match, and write_rig_bin
+    rebuilds them from images.bin."""
+    model_dir = Path(model_dir)
+    images_bin = model_dir / 'images.bin'
+    entries = []
+    with open(images_bin, 'rb') as f:
+        n = struct.unpack('Q', f.read(8))[0]
+        for _ in range(n):
+            iid = struct.unpack('I', f.read(4))[0]
+            qw, qx, qy, qz = struct.unpack('dddd', f.read(32))
+            tv = np.array(struct.unpack('ddd', f.read(24)))
+            cid = struct.unpack('I', f.read(4))[0]
+            name = b''
+            while True:
+                c = f.read(1)
+                if c in (b'\x00', b''):
+                    break
+                name += c
+            npts = struct.unpack('Q', f.read(8))[0]
+            pts = f.read(npts * 24)
+            Rc = R.from_quat([qx, qy, qz, qw]).as_matrix()
+            centre = s * Rw @ (-Rc.T @ tv) + t
+            R_new = Rc @ Rw.T
+            q = R.from_matrix(R_new).as_quat()  # xyzw
+            if q[3] < 0:
+                q = -q
+            entries.append((iid, (q[3], q[0], q[1], q[2]), -R_new @ centre, cid, name, npts, pts))
+    with open(images_bin, 'wb') as f:
+        f.write(struct.pack('Q', len(entries)))
+        for iid, q, tn, cid, name, npts, pts in entries:
+            f.write(struct.pack('I', iid))
+            f.write(struct.pack('dddd', *q))
+            f.write(struct.pack('ddd', *tn))
+            f.write(struct.pack('I', cid))
+            f.write(name + b'\x00')
+            f.write(struct.pack('Q', npts))
+            f.write(pts)
+    p3d = model_dir / 'points3D.bin'
+    if p3d.exists():
+        data = p3d.read_bytes()
+        out, pos = bytearray(data[:8]), 8
+        for _ in range(struct.unpack_from('Q', data, 0)[0]):
+            # point3D_id (8) xyz (24) rgb (3) error (8) track_length (8) track (8 each)
+            xyz = np.array(struct.unpack_from('ddd', data, pos + 8))
+            end = pos + 51 + 8 * struct.unpack_from('Q', data, pos + 43)[0]
+            out += data[pos:pos + 8] + struct.pack('ddd', *(s * Rw @ xyz + t)) + data[pos + 32:end]
+            pos = end
+        p3d.write_bytes(bytes(out))
+    for _stale in ('rigs.bin', 'frames.bin'):
+        (model_dir / _stale).unlink(missing_ok=True)
 
 
 def _run_rig_bundle_adjustment(colmap_dir, db_path, rig_config_path, output_dir,
@@ -2661,6 +2713,7 @@ def _run_rig_bundle_adjustment(colmap_dir, db_path, rig_config_path, output_dir,
     triangulated model with the LiDAR poses. Returns (ok, reason): reason says
     why the LiDAR poses were kept (None on success)."""
     before = _read_image_poses(output_dir / 'images.bin')
+    _p3d_backup = colmap_dir / 'points3D_before_ba.bin'
     rigged_dir = colmap_dir / 'sparse_rigged'
     if rigged_dir.exists():
         shutil.rmtree(rigged_dir)
@@ -2815,7 +2868,11 @@ def _run_rig_bundle_adjustment(colmap_dir, db_path, rig_config_path, output_dir,
             _ba_cmd += ['--BundleAdjustment.position_priors_path', str(_priors_path)]
         else:
             print('  ⚠ position_priors_path not supported by this COLMAP build — '
-                  'BA will likely drift in scale and be reverted')
+                  'the result is aligned to the LiDAR before it is checked')
+        # Keep the triangulated points: on a rejected run the poses go back to
+        # the LiDAR ones, and the points must go back with them.
+        if (output_dir / 'points3D.bin').exists():
+            shutil.copy2(str(output_dir / 'points3D.bin'), str(_p3d_backup))
         subprocess.run(_ba_cmd, check=True)
     except subprocess.CalledProcessError as e:
         print(f"  ⚠ colmap {e.cmd[1]} failed (exit {e.returncode}); keeping the LiDAR poses")
@@ -2837,25 +2894,36 @@ def _run_rig_bundle_adjustment(colmap_dir, db_path, rig_config_path, output_dir,
               f"{np.median(shift) * 100:.1f} cm (max {shift.max() * 100:.1f} cm), "
               f"rotation median {np.median(turn):.2f}° (max {turn.max():.2f}°)")
 
-    # Validate BA output against LiDAR ground truth.
-    # If the BA drifted more than 10 cm per image or the path-length scale
-    # changed by more than 1%, revert to the pre-BA (LiDAR) poses.
+    # Validate against the LiDAR after aligning the whole model to it (see
+    # _align_ba_to_lidar); revert to the LiDAR poses and the triangulated
+    # points if the images still end up far from their LiDAR positions.
+    fit = None
     if session_path is not None:
         try:
             lidar_centers_val = _load_lidar_centers_for_model(output_dir, session_path)
-            ba_ok, med_shift, scale, max_shift = _check_ba_against_lidar(after, lidar_centers_val)
-            print(f"  BA vs LiDAR: median shift {med_shift*100:.1f} cm (max {max_shift*100:.1f} cm), "
-                  f"path-length scale {scale:.4f}")
-            if not ba_ok:
-                reason = (f"validation: max shift from LiDAR {max_shift*100:.1f} cm (limit 10 cm), "
-                          f"median {med_shift*100:.1f} cm, path-length scale {scale:.4f} (limit ±1%)")
-                print(f"  ✗ BA {reason} — reverting to LiDAR poses")
-                # Restore pre-BA poses from 'before'
-                _revert_images_bin(output_dir / 'images.bin', before)
-                return False, reason
+            fit = _align_ba_to_lidar(after, before, lidar_centers_val)
         except Exception as _ve:
             print(f"  ⚠ BA validation skipped: {_ve}")
-    return True, None
+    try:
+        if fit is not None:
+            print(f"  BA vs LiDAR after alignment (scale {fit['scale']:.4f}, turn {fit['turn_deg']:.2f}°, "
+                  f"{fit['n']} images): distance median {fit['median'] * 100:.1f} cm, "
+                  f"95th percentile {fit['p95'] * 100:.1f} cm, max {fit['max'] * 100:.1f} cm")
+            if not fit['ok']:
+                reason = (f"validation: after aligning to the LiDAR (scale {fit['scale']:.4f}), "
+                          f"distance to the LiDAR positions median {fit['median'] * 100:.1f} cm "
+                          f"(limit 5 cm), 95th percentile {fit['p95'] * 100:.1f} cm (limit 10 cm)")
+                print(f"  ✗ BA {reason} — reverting to LiDAR poses")
+                _revert_images_bin(output_dir / 'images.bin', before)
+                if _p3d_backup.exists():
+                    shutil.copy2(str(_p3d_backup), str(output_dir / 'points3D.bin'))
+                for _stale in ('rigs.bin', 'frames.bin'):
+                    (output_dir / _stale).unlink(missing_ok=True)
+                return False, reason
+            _apply_sim3_to_model(output_dir, fit['scale'], fit['R'], fit['t'])
+        return True, None
+    finally:
+        _p3d_backup.unlink(missing_ok=True)
 
 
 def _revert_images_bin(images_bin, before_poses):
@@ -2909,6 +2977,13 @@ def run_pipeline(session_dir, exhaustive=True, bundle_adjustment=False,
         poses_only = False
     colmap_dir = session_path / 'colmap'
     colmap_dir.mkdir(exist_ok=True)
+    # This export replaces sparse/0. calibrate_rig.py's baseline copy of an
+    # earlier export's images.bin and its report no longer describe it: a
+    # stale baseline made the next calibrate_rig run fit the old poses.
+    for _stale in (colmap_dir / 'sparse' / '0' / 'images_pipeline.bin',
+                   colmap_dir / 'calibrate_rig_report.json'):
+        if _stale.exists():
+            _stale.unlink()
 
     T_camera_lidar = _load_calibration(session_path)
     print("1. Preparing perspective tiles from ERP images...")
@@ -3453,33 +3528,7 @@ def run_pipeline(session_dir, exhaustive=True, bundle_adjustment=False,
         return False
     print("✓ Export verification passed: every image has a frame and the rig reproduces its pose")
 
-    print("\nCreating colmap.zip...")
-    import zipfile
-    zip_path = session_path / 'colmap.zip'
-    # Exclude files training doesn't use:
-    #   face_erp_slice/  — intermediate matching images, not part of the model
-    #   database.db      — large, only needed for re-running COLMAP steps
-    #   init_sparse/     — intermediate init model, superseded by sparse/0
-    #   *.ply            — large point clouds, not needed by trainers
-    _zip_excludes = {'database.db'}
-    _zip_exclude_dirs = {'face_erp_slice', 'init_sparse'}
-    with zipfile.ZipFile(str(zip_path), 'w', zipfile.ZIP_DEFLATED) as zf:
-        for f in sorted(colmap_dir.rglob('*')):
-            if not f.is_file():
-                continue
-            rel = f.relative_to(session_path)
-            parts = rel.parts
-            # Skip excluded filenames
-            if f.name in _zip_excludes:
-                continue
-            # Skip excluded directories (anywhere in path)
-            if any(p in _zip_exclude_dirs for p in parts):
-                continue
-            # Skip .ply files (merged.ply, reconstructed.ply)
-            if f.suffix.lower() == '.ply':
-                continue
-            zf.write(f, rel)
-    print(f"✓ colmap.zip: {zip_path}")
+    write_colmap_zip(session_path)
 
     return True
 

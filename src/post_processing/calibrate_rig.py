@@ -6,12 +6,13 @@
 # Description: Post-export rig calibration refinement.
 #
 # LiDAR mode (triggered by colmap/pose_source.json {"pose_source":"lidar"}):
-#   Aligns all exported image centres to the LiDAR-derived world positions,
-#   fits one rotation+translation correction per camera body (all X5 faces
-#   share one correction; OAK-1 gets its own), updates images.bin, frames.bin,
-#   and sensor_from_rig in rigs.bin, then re-renders depth_images from the
-#   corrected poses. Optionally writes the X5 correction back to the
-#   calibration YAML so future sessions start from the improved extrinsic.
+#   Holds the LiDAR trajectory fixed and fits one calibration correction per
+#   camera (all tiles of a 360 camera share one; OAK-1 gets its own) from the
+#   SfM matches: a rotation and a camera-centre shift, both in the LiDAR body
+#   frame, so a calibration error is modelled the same way at every heading.
+#   Applies the corrections to the exported poses, rebuilds rigs.bin and
+#   frames.bin, then re-renders depth_images. With --write-calib, writes each
+#   corrected calibration to that camera's YAML so later sessions use it.
 #
 # Mobile mode (no pose_source.json, or pose_source != "lidar"):
 #   Behaviour unchanged from the original calibrate_rig logic (not implemented
@@ -201,141 +202,163 @@ def _w2c_from_center_R(center, R_c2w):
 
 
 # ---------------------------------------------------------------------------
-# Subfolder classification
+# Camera bodies and LiDAR poses
 # ---------------------------------------------------------------------------
 
-def _body_for_image(name, session_path=None):
-    """Return camera body label based on image subfolder and .cam_index.
-    
-    In multi-camera sessions, identifies the actual camera hardware (x5, x3,
-    onex2, oak1) from multi_camera.yaml using the cam_index. This ensures
-    each camera body gets its own calibration fit, not just 'x5' for all 360s.
-    """
-    sf = name.split('/')[0]
-    if sf.startswith('face_oak1'):
-        return 'oak1'
-    
-    # Extract cam_idx from subfolder name (e.g., face_00_cam1 -> 1)
-    cam_idx = 0
-    if '_cam' in sf:
-        try:
-            cam_idx = int(sf.split('_cam')[-1])
-        except (ValueError, IndexError):
-            pass
-    
-    # Look up camera_hw from multi_camera.yaml
-    if session_path is not None:
-        mc_path = Path(session_path).parent.parent / 'src' / 'atlas-scanner' / 'src' / 'config' / 'multi_camera.yaml'
-        if not mc_path.exists():
-            mc_path = Path(__file__).resolve().parent.parent / 'config' / 'multi_camera.yaml'
-        if mc_path.exists():
-            try:
-                mc = yaml.safe_load(mc_path.read_text()) or {}
-                cameras = mc.get('cameras', {})
-                cam_cfg = cameras.get(f'cam_{cam_idx}', {})
-                hw = cam_cfg.get('camera_hw', '')
-                if hw:
-                    return hw
-            except (OSError, yaml.YAMLError, KeyError, TypeError):
-                pass
-    
-    return 'x5'  # fallback
-
-
-def _face_idx_for_image(name):
-    sf = name.split('/')[0]
+def _oak1_slot():
+    """multi_camera.yaml slot index of the OAK-1 (3 if it is not listed)."""
+    mc_path = Path(__file__).resolve().parent.parent / 'config' / 'multi_camera.yaml'
     try:
-        return int(sf.split('_')[1])
-    except (IndexError, ValueError):
-        return 0
+        for key, cfg in (yaml.safe_load(mc_path.read_text()) or {}).get('cameras', {}).items():
+            if cfg.get('camera_hw') == 'oak1':
+                return int(key.split('_')[1])
+    except (OSError, yaml.YAMLError, AttributeError, ValueError, IndexError):
+        pass
+    return 3
 
 
-# ---------------------------------------------------------------------------
-# LiDAR-referenced alignment
-# ---------------------------------------------------------------------------
+def _load_image_lidar(session_path, images):
+    """For each image whose scan has a LiDAR pose, return
+    img_id -> {'key': (camera_hw, cam_index), 'M': R_ROS2COLMAP @ R_lidar_to_world,
+               'p': LiDAR position in the COLMAP world}.
 
-def _load_lidar_centers(session_path, images, R_ros2col):
-    """For each image, load the LiDAR-derived camera center from trajectory.json.
-    Returns dict img_id -> center_colmap (3,)."""
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from camera_hw import load_calibration_transform, cam_index_for_scan
+    The key is the calibration the export posed the scan with
+    (panorama_sfm_colmap._calibration_key_for_scan): the session's camera in a
+    single-camera session, the .cam_index slot otherwise. It used to come from
+    the folder name, which sent the face_NN folders of single-camera sessions
+    (no _camN suffix) to cam_0: an X3-only session was fitted against the
+    X5's calibration and its correction written to the X5's YAML.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from panorama_sfm_colmap import _calibration_key_for_scan, _lidar_pose_for_scan, _pano_number
 
-    scan_dirs = {int(d.name.split('_')[-1]): d
-                 for d in sorted(session_path.glob('fusion_scan_*'))
-                 if d.is_dir()}
-
-    # Cache T_camera_lidar per (body, cam_idx) to handle multi-camera sessions
-    # where cam0 might be X5 and cam1 might be X3 with different calibrations.
-    _T_cache = {}
-
-    def _get_T(body, cam_idx, scan_dir):
-        cache_key = (body, cam_idx)
-        if cache_key not in _T_cache:
-            try:
-                T, _ = load_calibration_transform(body, cam_idx)
-                _T_cache[cache_key] = T
-            except Exception:
-                _T_cache[cache_key] = np.eye(4)
-        return _T_cache[cache_key]
-
-    lidar_centers = {}
-    for img_id, img in images.items():
-        name = img['name']
-        pano_num = None
+    scan_dirs = {}
+    for d in Path(session_path).glob('fusion_scan_*'):
         try:
-            pano_num = int(name.split('pano_')[1].split('.')[0])
-        except (IndexError, ValueError):
+            scan_dirs[int(d.name.split('_')[-1])] = d
+        except ValueError:
             continue
-        scan_dir = scan_dirs.get(pano_num)
+    oak_key = ('oak1', _oak1_slot())
+    by_scan = {}
+    out = {}
+    for iid, img in images.items():
+        name = img['name']
+        scan_dir = scan_dirs.get(_pano_number(name))
         if scan_dir is None:
             continue
-        traj_f = scan_dir / 'trajectory_icp_refined.json'
-        if not traj_f.exists():
-            traj_f = scan_dir / 'trajectory.json'
-        if not traj_f.exists():
+        if scan_dir not in by_scan:
+            by_scan[scan_dir] = (_lidar_pose_for_scan(scan_dir),
+                                 _calibration_key_for_scan(scan_dir, session_path))
+        pose, key = by_scan[scan_dir]
+        if pose is None:
             continue
-        try:
-            traj = json.loads(traj_f.read_text())
-            lp = traj['current_pose']['lidar_pose']
-            pos = np.array([lp['position']['x'], lp['position']['y'], lp['position']['z']])
-            q_xyzw = [lp['orientation']['x'], lp['orientation']['y'],
-                      lp['orientation']['z'], lp['orientation']['w']]
-            R_lidar_w = Rotation.from_quat(q_xyzw).as_matrix()
-            
-            # Get cam_idx from scan directory
-            ci = cam_index_for_scan(scan_dir)
-            body = _body_for_image(name, session_path)
-            T = _get_T(body, ci, scan_dir)
-            T_lidar_cam = np.linalg.inv(T)
-            C_ros = pos + R_lidar_w @ T_lidar_cam[:3, 3]
-            lidar_centers[img_id] = R_ros2col @ C_ros
-        except (KeyError, TypeError, json.JSONDecodeError):
-            continue
-    return lidar_centers
+        if name.split('/')[0].startswith('face_oak1'):
+            key = oak_key
+        pos, R_lidar_w = pose
+        out[iid] = {'key': tuple(key), 'M': R_ROS2COLMAP @ R_lidar_w,
+                    'p': R_ROS2COLMAP @ np.asarray(pos, dtype=float)}
+    return out
 
 
-def _fit_correction_from_matches(db_path, images, lidar_centers_by_id,
-                                 session_path=None, triangulate_from=None):
-    """Estimate per-camera-body rotation and lever-arm correction from
-    image matches, with LiDAR poses held fixed.
+def _face_rotation(name):
+    """cam_from_pano rotation of an image's cube-map face (identity for the
+    OAK-1, whose images are not tiles of a panorama)."""
+    sf = name.split('/')[0]
+    if sf.startswith('face_oak1'):
+        return np.eye(3)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from panorama_sfm_colmap import FACES_CAM_FROM_PANO
+    try:
+        return np.asarray(FACES_CAM_FROM_PANO[int(sf.split('_')[1])])
+    except (IndexError, ValueError):
+        return np.eye(3)
 
-    Triangulates 3D points from `triangulate_from` poses (defaults to `images`
-    if not given).  Pass the original images.bin poses as `triangulate_from`
-    when `images` has been reset to LiDAR poses: the inlier matches in
-    two_view_geometries were verified against the original poses, so
-    triangulation must use those same poses to get valid 3D points.
 
-    Returns dict (body, cam_idx) -> (R_corr 3x3, t_corr 3, angle_deg, t_cm).
+def _key_label(key):
+    return f'{key[0]}(cam{key[1]})'
+
+
+# ---------------------------------------------------------------------------
+# Correction model
+# ---------------------------------------------------------------------------
+#
+# A camera's correction is a rotation D and a camera-centre shift d, both in
+# the LiDAR body frame: its camera-from-LiDAR rotation becomes R_cl @ D and
+# its centre in the LiDAR frame c + d. With M = R_ROS2COLMAP @ R_lidar_to_world
+# of the image's scan, the image pose changes as
+#     R_w2c_new = R_w2c @ M @ D @ M.T        C_new = C + M @ d
+# The rig turns between stops, so a calibration error is fixed in the body
+# frame, not in the world. One world-frame rotation per camera, applied about
+# the world origin (the previous model), can absorb a yaw error but not a
+# tilt, whose world direction changes with the heading; and writing it back
+# as R_corr @ R_cl turned it into a different rotation (for the X3's
+# mounting it roughly doubled a pitch error).
+
+# Weak prior on the centre shift (pixels per metre): keeps a component the
+# matches cannot see at zero, without pulling on the ones they can.
+LEVER_ARM_PRIOR_PX_PER_M = 100.0
+# The height of the cameras above the LiDAR is seen only through the rig's
+# tilt between stops (moving all cameras up by the same amount moves the
+# triangulated points with them). The tilt of a hand-moved rig is usually
+# enough, but a rig that only turns about the vertical gives no height, and
+# the prior then split a height difference between the cameras, moving one
+# that was right.
+# So when the common height is uncertain by more than this, the height of
+# one camera stays as calibrated (the session's camera, or the 360 camera
+# with the lowest slot) and the others get theirs relative to it.
+HEIGHT_SIGMA_MAX_M = 0.01
+
+
+def _apply_correction_to_images(images, D, d, img_ids, lidar):
+    """Apply the correction (D, d) (LiDAR frame, see above) to images[img_ids]."""
+    for iid in img_ids:
+        img = images[iid]
+        M = lidar[iid]['M']
+        R_w2c = _qvec_to_R(img['qvec'])
+        C = -R_w2c.T @ img['tvec']
+        R_new = R_w2c @ M @ D @ M.T
+        C_new = C + M @ d
+        img['qvec'] = _R_to_qvec(R_new)
+        img['tvec'] = -R_new @ C_new
+
+
+def _implied_calibration(images, lidar, img_ids):
+    """The calibration images[img_ids] were posed with: R_w2c = F @ R_cl @ M.T
+    and C = p + M @ c, F being the tile's cube-face rotation. Returns
+    (R_cl, c, rotation spread deg, centre spread m); the spreads are ~0 for an
+    export built from the LiDAR poses."""
+    Rs, cs = [], []
+    for iid in img_ids:
+        img, fr = images[iid], lidar[iid]
+        R_w2c = _qvec_to_R(img['qvec'])
+        C = -R_w2c.T @ img['tvec']
+        Rs.append(_face_rotation(img['name']).T @ R_w2c @ fr['M'])
+        cs.append(fr['M'].T @ (C - fr['p']))
+    rots = Rotation.from_matrix(np.array(Rs))
+    R_mean = rots.mean()
+    spread = float(np.degrees(np.max(np.linalg.norm((rots * R_mean.inv()).as_rotvec(), axis=1))))
+    cs = np.array(cs)
+    c = np.median(cs, axis=0)
+    return R_mean.as_matrix(), c, spread, float(np.max(np.linalg.norm(cs - c, axis=1)))
+
+
+def _fit_correction_from_matches(db_path, images, lidar, max_matches=100000):
+    """Estimate one correction per camera (see "Correction model") from the
+    verified matches in database.db, with the LiDAR poses held fixed.
+
+    All cameras are fitted together. Each match is triangulated from its two
+    corrected rays and compared with both observed rays, so the points move
+    with the correction. Triangulating once from the uncorrected poses and
+    holding the points fixed let them absorb most of the error: each pass
+    recovered a few percent of it and the plateau check stopped the loop
+    early. The error of a ray is its angle in pixels at the focal length,
+    which stays smooth when a wrong match's point passes behind a camera (a
+    fixed penalty there made the cost jump and stalled the fit).
+
+    Returns dict key -> (D 3x3, d 3, rotation_deg, centre_shift_cm), key
+    being lidar[img_id]['key'].
     """
     import sqlite3 as _sq
-    from scipy.spatial.transform import Rotation as _Rot
-    from scipy.optimize import least_squares as _lsq
-
-    if triangulate_from is None:
-        triangulate_from = images
-    import sqlite3 as _sq
-    from scipy.spatial.transform import Rotation as _Rot
     from scipy.optimize import least_squares as _lsq
 
     if not db_path.exists():
@@ -346,13 +369,10 @@ def _fit_correction_from_matches(db_path, images, lidar_centers_by_id,
     # DB image_id -> name (DB IDs differ from images.bin IDs)
     db_name_to_id = {name: iid for iid, name in
                      conn.execute('SELECT image_id, name FROM images').fetchall()}
-    # images.bin img_id -> DB image_id (via name)
-    bin_to_db: dict[int, int] = {}
     db_to_bin: dict[int, int] = {}
     for bin_id, img in images.items():
         db_id = db_name_to_id.get(img['name'])
-        if db_id is not None:
-            bin_to_db[bin_id] = db_id
+        if db_id is not None and bin_id in lidar:
             db_to_bin[db_id] = bin_id
 
     # Camera intrinsics from DB (keyed by DB camera_id)
@@ -370,6 +390,7 @@ def _fit_correction_from_matches(db_path, images, lidar_centers_by_id,
         iid: cid for iid, cid in
         conn.execute('SELECT image_id, camera_id FROM images').fetchall()
     }
+    db_to_bin = {d: b for d, b in db_to_bin.items() if db_img_cam.get(d) in cam_params}
 
     # Keypoints: DB image_id -> Nx2 float64 (x, y only)
     kp_cache: dict[int, np.ndarray] = {}
@@ -386,22 +407,16 @@ def _fit_correction_from_matches(db_path, images, lidar_centers_by_id,
     # pair_id encodes both image IDs: id1 = pair_id // 2147483647,
     #                                  id2 = pair_id % 2147483647  (id1 < id2)
     # data contains Nx2 uint32 inlier index pairs.
-    match_pairs: list[tuple] = []  # (db_id1, db_id2, pts1 Nx2, pts2 Nx2)
+    match_pairs: list[tuple] = []  # (db_id1, db_id2, inlier index pairs)
     for pair_id, r, c, data in conn.execute(
             'SELECT pair_id, rows, cols, data FROM two_view_geometries '
             'WHERE rows > 0 AND data IS NOT NULL'):
         db_id1 = pair_id // 2147483647
         db_id2 = pair_id % 2147483647
-        if db_id1 not in db_to_bin or db_id2 not in db_to_bin:
+        if (db_id1 not in db_to_bin or db_id2 not in db_to_bin or r < 8
+                or db_id1 not in kp_cache or db_id2 not in kp_cache):
             continue
-        kp1 = kp_cache.get(db_id1)
-        kp2 = kp_cache.get(db_id2)
-        if kp1 is None or kp2 is None or r < 8:
-            continue
-        idx = np.frombuffer(data, dtype=np.uint32).reshape(r, c)
-        pts1 = kp1[idx[:, 0]]
-        pts2 = kp2[idx[:, 1]]
-        match_pairs.append((db_id1, db_id2, pts1, pts2))
+        match_pairs.append((db_id1, db_id2, np.frombuffer(data, dtype=np.uint32).reshape(r, c)))
 
     conn.close()
 
@@ -409,246 +424,146 @@ def _fit_correction_from_matches(db_path, images, lidar_centers_by_id,
         print('  No verified match pairs found in database')
         return {}
 
-    # Build per-image info using images.bin IDs.
-    # _img_info_tri uses triangulate_from poses (original images.bin) for
-    # building 3D points; _img_info uses images poses (LiDAR-reset) for fitting.
-    def _img_info_tri(bin_id):
-        """Pose from triangulate_from — used for triangulation only."""
-        img = triangulate_from[bin_id]
-        name = img['name']
-        sf = name.split('/')[0]
-        ci = 0
-        if '_cam' in sf:
-            try: ci = int(sf.split('_cam')[-1])
-            except ValueError: pass
-        body = _body_for_image(name, session_path)
-        return {
-            'body_key': (body, ci),
-            'R_w2c': _qvec_to_R(img['qvec']),
-            't_w2c': img['tvec'].copy(),
-            'db_cam_id': db_img_cam.get(bin_to_db.get(bin_id, -1), -1),
-        }
+    # Per-image arrays; matches refer to them by index
+    db_ids = sorted({d for p in match_pairs for d in p[:2]})
+    pos_of = {d: n for n, d in enumerate(db_ids)}
+    keys = sorted({lidar[db_to_bin[d]]['key'] for d in db_ids})
+    key_of = {k: n for n, k in enumerate(keys)}
+    R_img = np.array([_qvec_to_R(images[db_to_bin[d]]['qvec']) for d in db_ids])
+    C_img = np.array([-_qvec_to_R(images[db_to_bin[d]]['qvec']).T @ images[db_to_bin[d]]['tvec']
+                      for d in db_ids])
+    M_img = np.array([lidar[db_to_bin[d]]['M'] for d in db_ids])
+    k_img = np.array([key_of[lidar[db_to_bin[d]]['key']] for d in db_ids])
+    K_img = np.array([cam_params[db_img_cam[d]] for d in db_ids])
 
-    def _img_info(bin_id):
-        """Pose from images — used for the residual fit."""
-        img = images[bin_id]
-        name = img['name']
-        sf = name.split('/')[0]
-        ci = 0
-        if '_cam' in sf:
-            try: ci = int(sf.split('_cam')[-1])
-            except ValueError: pass
-        body = _body_for_image(name, session_path)
-        return {
-            'body_key': (body, ci),
-            'R_w2c': _qvec_to_R(img['qvec']),
-            't_w2c': img['tvec'].copy(),
-            'db_cam_id': db_img_cam.get(bin_to_db.get(bin_id, -1), -1),
-        }
-
-    # Collect observations per body key
-    # obs[bk] = list of (px 2, R_w2c 3x3, t_w2c 3, cam_id int, pt3d 3)
-    obs_by_body: dict[tuple, list] = {}
-
-    def _unproject(pts, cam_id, R_w2c):
-        p = cam_params.get(cam_id)
-        if p is None: return None
-        fx, fy, cx, cy = p
-        x = (pts[:, 0] - cx) / fx
-        y = (pts[:, 1] - cy) / fy
-        rays = np.stack([x, y, np.ones(len(x))], axis=1)
-        rays /= np.linalg.norm(rays, axis=1, keepdims=True)
-        return (R_w2c.T @ rays.T).T  # world-frame unit rays
-
-    def _triangulate_batch(C1, dirs1, C2, dirs2):
-        """Vectorised mid-point triangulation for N point pairs."""
-        # For each pair: minimise ||C1 + t1*d1 - C2 - t2*d2||^2
-        # A @ [t1, t2] = b  per point
-        pts = []
-        for i in range(len(dirs1)):
-            A = np.stack([dirs1[i], -dirs2[i]], axis=1)
-            b = C2 - C1
-            res = np.linalg.lstsq(A, b, rcond=None)
-            t1 = res[0][0]
-            pts.append(C1 + t1 * dirs1[i])
-        return np.array(pts)
-
-    for db_id1, db_id2, pts1, pts2 in match_pairs:
-        bin1 = db_to_bin[db_id1]
-        bin2 = db_to_bin[db_id2]
-        if bin1 not in lidar_centers_by_id or bin2 not in lidar_centers_by_id:
+    # Matches, thinned to at most max_matches (fixed seed: same result each run)
+    n_total = sum(len(p[2]) for p in match_pairs)
+    keep = min(1.0, max_matches / max(n_total, 1))
+    rng = np.random.default_rng(0)
+    ia, ib, pa, pb = [], [], [], []
+    for db_id1, db_id2, idx in match_pairs:
+        if keep < 1.0:
+            idx = idx[rng.random(len(idx)) < keep]
+        if not len(idx):
             continue
-        # Triangulate from original poses (inliers were verified against these)
-        tri1 = _img_info_tri(bin1)
-        tri2 = _img_info_tri(bin2)
-        C1 = -tri1['R_w2c'].T @ tri1['t_w2c']
-        C2 = -tri2['R_w2c'].T @ tri2['t_w2c']
-        rays1 = _unproject(pts1, tri1['db_cam_id'], tri1['R_w2c'])
-        rays2 = _unproject(pts2, tri2['db_cam_id'], tri2['R_w2c'])
-        if rays1 is None or rays2 is None:
-            continue
-        pt3ds = _triangulate_batch(C1, rays1, C2, rays2)
-        # Depth filter against triangulation poses
-        d1 = (tri1['R_w2c'] @ (pt3ds - C1).T)[2]
-        d2 = (tri2['R_w2c'] @ (pt3ds - C2).T)[2]
-        valid = (d1 > 0.05) & (d2 > 0.05)
-        # Collect observations using fit poses (images, LiDAR-reset)
-        inf1 = _img_info(bin1)
-        inf2 = _img_info(bin2)
-        for i, ok in enumerate(valid):
-            if not ok: continue
-            for bk, inf, px in [(inf1['body_key'], inf1, pts1[i]),
-                                 (inf2['body_key'], inf2, pts2[i])]:
-                obs_by_body.setdefault(bk, []).append(
-                    (px, inf['R_w2c'], inf['t_w2c'],
-                     inf['db_cam_id'], pt3ds[i]))
+        ia.append(np.full(len(idx), pos_of[db_id1]))
+        ib.append(np.full(len(idx), pos_of[db_id2]))
+        pa.append(kp_cache[db_id1][idx[:, 0]])
+        pb.append(kp_cache[db_id2][idx[:, 1]])
+    ia, ib = np.concatenate(ia), np.concatenate(ib)
+    pa, pb = np.concatenate(pa), np.concatenate(pb)
+
+    def _rays(px, K):  # unit rays in the camera frame
+        r = np.stack([(px[:, 0] - K[:, 2]) / K[:, 0], (px[:, 1] - K[:, 3]) / K[:, 1],
+                      np.ones(len(px))], axis=1)
+        return r / np.linalg.norm(r, axis=1, keepdims=True)
+    ra_cam, rb_cam = _rays(pa, K_img[ia]), _rays(pb, K_img[ib])
+    n_keys = len(keys)
+
+    def _poses(x):
+        p = x.reshape(n_keys, 6)
+        D = Rotation.from_rotvec(p[:, :3]).as_matrix()[k_img]
+        R_new = R_img @ M_img @ D @ M_img.transpose(0, 2, 1)
+        C_new = C_img + np.einsum('nij,nj->ni', M_img, p[k_img, 3:])
+        return R_new, C_new
+
+    f_a = 0.5 * (K_img[ia, 0] + K_img[ia, 1])[:, None]
+    f_b = 0.5 * (K_img[ib, 0] + K_img[ib, 1])[:, None]
+
+    def _ray_error(R_w2c, C, X, ray, f):
+        """f * (direction to X - observed ray), camera frame: ~ pixels."""
+        d = np.einsum('nij,nj->ni', R_w2c, X - C)
+        d /= np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
+        return f * (d - ray)
+
+    def _match_residuals(x):
+        R_new, C_new = _poses(x)
+        Ra, Rb, Ca, Cb = R_new[ia], R_new[ib], C_new[ia], C_new[ib]
+        da = np.einsum('nji,nj->ni', Ra, ra_cam)        # world rays: R.T @ ray
+        db = np.einsum('nji,nj->ni', Rb, rb_cam)
+        # mid-point of the closest points of the two rays
+        w = Cb - Ca
+        a12 = np.einsum('ij,ij->i', da, db)
+        b1, b2 = np.einsum('ij,ij->i', da, w), np.einsum('ij,ij->i', db, w)
+        den = np.maximum(1.0 - a12 ** 2, 1e-9)
+        s, u = (b1 - a12 * b2) / den, (a12 * b1 - b2) / den
+        X = 0.5 * ((Ca + s[:, None] * da) + (Cb + u[:, None] * db))
+        return _ray_error(Ra, Ca, X, ra_cam, f_a), _ray_error(Rb, Cb, X, rb_cam, f_b)
+
+    def _robust(e, loss, f):
+        """Scale each ray error (rows of e) so its square is loss(|e|^2):
+        the robust loss applies per match, not to the prior below."""
+        z = np.sum(e ** 2, axis=1) / f ** 2
+        rho = 2.0 * (np.sqrt(1.0 + z) - 1.0) if loss == 'soft_l1' else np.log1p(z)
+        return e * np.sqrt(rho / np.maximum(z, 1e-12))[:, None]
+
+    def _solve(free):
+        """Fit the parameters marked in `free` (6 per camera: rotation vector,
+        centre shift; the others stay 0). Returns (x, sigma of the common
+        height of the cameras in metres)."""
+        def _full(x_free):
+            x = np.zeros(6 * n_keys)
+            x[free] = x_free
+            return x
+
+        def _make_residuals(loss, f):
+            def _residuals(x_free):
+                x = _full(x_free)
+                ea, eb = _match_residuals(x)
+                return np.concatenate([_robust(ea, loss, f).ravel(), _robust(eb, loss, f).ravel(),
+                                       LEVER_ARM_PRIOR_PX_PER_M * x.reshape(n_keys, 6)[:, 3:].ravel()])
+            return _residuals
+
+        # soft_l1 converges from far (all rays a few pixels off at the start);
+        # then cauchy, which gives wrong matches almost no weight, refines.
+        res = _lsq(_make_residuals('soft_l1', 2.0), np.zeros(int(free.sum())), method='trf',
+                   max_nfev=200, x_scale=0.05)
+        res = _lsq(_make_residuals('cauchy', 1.0), res.x, method='trf',
+                   max_nfev=100, x_scale=0.05)
+        # uncertainty of the common height from the matches alone
+        J = res.jac[:-3 * n_keys]
+        scale = 1.4826 * np.median(np.abs(res.fun[:-3 * n_keys]))
+        H = J.T @ J
+        H += np.eye(len(H)) * 1e-9 * np.trace(H) / len(H)
+        cols = np.cumsum(free) - 1
+        v = np.zeros(len(H))
+        for n in range(n_keys):
+            if free[6 * n + 5]:
+                v[cols[6 * n + 5]] = 1.0
+        sigma = (float(scale * np.sqrt(v @ np.linalg.solve(H, v)) / np.linalg.norm(v))
+                 if v.any() else 0.0)
+        return _full(res.x), sigma
+
+    free = np.ones(6 * n_keys, dtype=bool)
+    x_fit, height_sigma = _solve(free)
+    if height_sigma > HEIGHT_SIGMA_MAX_M:
+        erp = [n for n, k in enumerate(keys) if k[0] != 'oak1']
+        ref = min(erp, key=lambda n: keys[n][1]) if erp else 0
+        print(f'  The matches do not give the cameras\' height (±{height_sigma * 100:.0f} cm): '
+              f'{_key_label(keys[ref])} keeps its calibrated height')
+        free[6 * ref + 5] = False
+        x_fit, _ = _solve(free)
+    ea0, eb0 = _match_residuals(np.zeros(6 * n_keys))
+    ea1, eb1 = _match_residuals(x_fit)
 
     corrections: dict[tuple, tuple] = {}
-    for bk, obs in sorted(obs_by_body.items()):
-        if len(obs) < 20:
-            print(f'  {bk[0]}(cam{bk[1]}): only {len(obs)} observations — skipping')
+    for n, key in enumerate(keys):
+        sel_a, sel_b = k_img[ia] == n, k_img[ib] == n
+        n_obs = int(sel_a.sum() + sel_b.sum())
+        if n_obs < 20:
+            print(f'  {_key_label(key)}: only {n_obs} observations — skipping')
             continue
-        obs_px   = np.array([o[0] for o in obs])
-        obs_Rw2c = np.array([o[1] for o in obs])
-        obs_tw2c = np.array([o[2] for o in obs])
-        obs_cid  = [o[3] for o in obs]
-        obs_pt3d = np.array([o[4] for o in obs])
-
-        def _residuals(params, obs_px=obs_px, obs_Rw2c=obs_Rw2c,
-                       obs_tw2c=obs_tw2c, obs_cid=obs_cid, obs_pt3d=obs_pt3d):
-            rv, tv = params[:3], params[3:]
-            R_c = _Rot.from_rotvec(rv).as_matrix()
-            res = []
-            for j in range(len(obs_px)):
-                p = cam_params.get(obs_cid[j])
-                if p is None: continue
-                fx, fy, cx, cy = p
-                Rn = obs_Rw2c[j] @ R_c.T
-                tn = obs_tw2c[j] - Rn @ tv
-                pc = Rn @ obs_pt3d[j] + tn
-                if pc[2] <= 0:
-                    res.extend([50.0, 50.0])
-                    continue
-                res.extend([
-                    fx * pc[0] / pc[2] + cx - obs_px[j, 0],
-                    fy * pc[1] / pc[2] + cy - obs_px[j, 1],
-                ])
-            return np.array(res)
-
-        result = _lsq(_residuals, np.zeros(6), method='lm',
-                      max_nfev=2000, ftol=1e-6, xtol=1e-6)
-        rv_fit, tv_fit = result.x[:3], result.x[3:]
+        def _rms(ea, eb):
+            e = np.concatenate([ea[sel_a], eb[sel_b]])
+            return float(np.sqrt(np.median(np.sum(e ** 2, axis=1))))
+        rv_fit, d_fit = x_fit[6 * n:6 * n + 3], x_fit[6 * n + 3:6 * n + 6]
         angle = float(np.degrees(np.linalg.norm(rv_fit)))
-        t_cm  = float(np.linalg.norm(tv_fit) * 100)
-        rms   = float(np.sqrt(np.mean(result.fun ** 2)))
-        print(f'  {bk[0]}(cam{bk[1]}) match-fit: '
-              f'{angle:.3f}°  t={t_cm:.1f}cm  rms={rms:.2f}px  n={len(obs)}')
-        corrections[bk] = (_Rot.from_rotvec(rv_fit).as_matrix(), tv_fit, angle, t_cm)
+        t_cm = float(np.linalg.norm(d_fit) * 100)
+        print(f'  {_key_label(key)} match-fit: {angle:.3f}°  centre {t_cm:.1f}cm  '
+              f'median ray error {_rms(ea0, eb0):.2f} -> {_rms(ea1, eb1):.2f}px  n={n_obs}')
+        corrections[key] = (Rotation.from_rotvec(rv_fit).as_matrix(), d_fit, angle, t_cm)
 
     return corrections
-
-
-def _apply_correction_to_images(images, R_corr, t_corr, img_ids):
-    """Apply (R_corr, t_corr) to camera poses.
-    R_corr rotates the camera body; t_corr is the lever-arm correction in world.
-      R_w2c_new = R_w2c_old @ R_corr.T
-      t_w2c_new = t_w2c_old - R_w2c_new @ t_corr
-    """
-    for img_id in img_ids:
-        img = images[img_id]
-        R_w2c_old = _qvec_to_R(img['qvec'])
-        R_w2c_new = R_w2c_old @ R_corr.T
-        t_w2c_new = img['tvec'] - R_w2c_new @ t_corr
-        img['qvec'] = _R_to_qvec(R_w2c_new)
-        img['tvec'] = t_w2c_new
-
-
-def _build_lidar_poses(session_path, images):
-    """Reconstruct LiDAR-derived w2c poses for every image from trajectory +
-    calibration.  Returns a dict img_id -> {'qvec', 'tvec'} with the same
-    keys as images but poses computed fresh from the scan data.
-
-    This is the canonical starting point for calibrate_rig: it must always
-    fit against the raw LiDAR poses, not against whatever is already in
-    images.bin (which may carry corrections from a previous run).
-    """
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from camera_hw import load_calibration_transform, cam_index_for_scan
-
-    scan_dirs = {int(d.name.split('_')[-1]): d
-                 for d in sorted(session_path.glob('fusion_scan_*'))
-                 if d.is_dir()}
-    _T_cache: dict = {}
-
-    def _get_T(body, ci):
-        key = (body, ci)
-        if key not in _T_cache:
-            try:
-                T, _ = load_calibration_transform(body, ci)
-                _T_cache[key] = T
-            except Exception:
-                _T_cache[key] = np.eye(4)
-        return _T_cache[key]
-
-    lidar_poses: dict[int, dict] = {}
-    for img_id, img in images.items():
-        name = img['name']
-        try:
-            pano_num = int(name.split('pano_')[1].split('.')[0])
-        except (IndexError, ValueError):
-            continue
-        scan_dir = scan_dirs.get(pano_num)
-        if scan_dir is None:
-            continue
-        traj_f = scan_dir / 'trajectory_icp_refined.json'
-        if not traj_f.exists():
-            traj_f = scan_dir / 'trajectory.json'
-        if not traj_f.exists():
-            continue
-        try:
-            traj = json.loads(traj_f.read_text())
-            lp = traj['current_pose']['lidar_pose']
-            pos = np.array([lp['position']['x'], lp['position']['y'], lp['position']['z']])
-            q_xyzw = [lp['orientation']['x'], lp['orientation']['y'],
-                      lp['orientation']['z'], lp['orientation']['w']]
-            R_lidar_w = Rotation.from_quat(q_xyzw).as_matrix()
-            ci = cam_index_for_scan(scan_dir)
-            body = _body_for_image(name, session_path)
-            T_cl = _get_T(body, ci)          # T_camera_lidar
-            T_lc = np.linalg.inv(T_cl)       # T_lidar_camera
-            # Camera orientation in world (ROS frame)
-            R_c2w_ros = R_lidar_w @ T_lc[:3, :3]
-            C_ros     = pos + R_lidar_w @ T_lc[:3, 3]
-            # Convert to COLMAP frame
-            R_c2w_col = R_ROS2COLMAP @ R_c2w_ros
-            C_col     = R_ROS2COLMAP @ C_ros
-            R_w2c = R_c2w_col.T
-            tvec  = -R_w2c @ C_col
-            q = Rotation.from_matrix(R_w2c).as_quat()  # xyzw
-            if q[3] < 0:
-                q = -q
-            lidar_poses[img_id] = {
-                'qvec': np.array([q[3], q[0], q[1], q[2]]),
-                'tvec': tvec,
-            }
-        except (KeyError, TypeError, json.JSONDecodeError):
-            continue
-    return lidar_poses
-
-
-    """Apply (R_corr, t_corr) to camera poses.
-    R_corr rotates the camera body; t_corr is the lever-arm correction in world.
-      R_w2c_new = R_w2c_old @ R_corr.T
-      t_w2c_new = t_w2c_old - R_w2c_new @ t_corr
-    """
-    for img_id in img_ids:
-        img = images[img_id]
-        R_w2c_old = _qvec_to_R(img['qvec'])
-        R_w2c_new = R_w2c_old @ R_corr.T
-        t_w2c_new = img['tvec'] - R_w2c_new @ t_corr
-        img['qvec'] = _R_to_qvec(R_w2c_new)
-        img['tvec'] = t_w2c_new
 
 
 # ---------------------------------------------------------------------------
@@ -676,46 +591,43 @@ def _rerender_depth(session_path, sparse_dir):
 # Calibration YAML write-back
 # ---------------------------------------------------------------------------
 
-def _write_calib_correction(session_path, R_corr, body='x5', cam_idx=0):
-    """Apply R_corr (COLMAP axes) to the camera calibration YAML.
+def _write_calib_correction(camera_hw, cam_idx, R_cl, c_lidar):
+    """Write an absolute calibration to the camera's YAML: the
+    camera-from-LiDAR rotation R_cl, stored as manual_*_adjustment on top of
+    the *_offset values, and the translation that puts the camera centre at
+    c_lidar (LiDAR frame).
 
-    Writes the correction as an ABSOLUTE manual adjustment (replacing any
-    previous manual_*_adjustment values).  This prevents compounding across
-    re-runs: each call sets the manual adjustment to exactly the correction
-    needed on top of the base *_offset values.
-    """
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from camera_hw import calibration_path, _to_plain
-    from scipy.spatial.transform import Rotation as _R
+    R_cl and c_lidar are the calibration the exported poses imply with the
+    fitted correction applied, so the result does not depend on what the
+    YAML held before (no compounding across runs). Previously the
+    correction was composed with the *_offset values alone, which also
+    dropped any manual adjustment the poses had been built with.
+    Returns the YAML path, or None."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from camera_hw import calibration_path, load_calibration_transform, _to_plain
 
-    # Convert correction from COLMAP axes back to ROS axes
-    R_corr_ros = R_ROS2COLMAP.T @ R_corr @ R_ROS2COLMAP
-
-    calib_p = calibration_path(body, cam_idx)
+    calib_p = calibration_path(camera_hw, cam_idx)
     if not calib_p.exists():
-        print(f'  ⚠ Calibration file not found for {body} cam{cam_idx}: {calib_p}')
-        return
+        print(f'  ⚠ Calibration file not found for {camera_hw} cam{cam_idx}: {calib_p}')
+        return None
+    T_old, calib = load_calibration_transform(camera_hw, cam_idx)
+    c_old = -T_old[:3, :3].T @ T_old[:3, 3]
 
-    calib = yaml.safe_load(calib_p.read_text())
-
-    # Base rotation (without any manual adjustment)
-    R_base = _R.from_euler('xyz', [
-        calib['roll_offset'], calib['pitch_offset'], calib['yaw_offset']
-    ]).as_matrix()
-
-    # Target total rotation = correction applied to base
-    R_target = R_corr_ros @ R_base
-    rpy_target = _R.from_matrix(R_target).as_euler('xyz')
-
-    # Store delta as manual adjustments (absolute, not additive)
-    calib['manual_roll_adjustment']  = float(rpy_target[0] - calib['roll_offset'])
-    calib['manual_pitch_adjustment'] = float(rpy_target[1] - calib['pitch_offset'])
-    calib['manual_yaw_adjustment']   = float(rpy_target[2] - calib['yaw_offset'])
-
+    rpy = Rotation.from_matrix(R_cl).as_euler('xyz')
+    for k, axis in enumerate(('roll', 'pitch', 'yaw')):
+        delta = rpy[k] - calib[f'{axis}_offset']
+        calib[f'manual_{axis}_adjustment'] = float((delta + np.pi) % (2 * np.pi) - np.pi)
+    t = -R_cl @ np.asarray(c_lidar, dtype=float)
+    calib['x_offset'], calib['y_offset'], calib['z_offset'] = (float(v) for v in t)
     calib_p.write_text(yaml.dump(_to_plain(calib), default_flow_style=False))
-    delta_deg = np.degrees(np.linalg.norm(_R.from_matrix(R_corr_ros).as_rotvec()))
-    print(f'  Wrote {body} calibration correction ({delta_deg:.2f}°) -> {calib_p.name}')
+
+    turn = float(np.degrees(np.linalg.norm(
+        Rotation.from_matrix(R_cl @ T_old[:3, :3].T).as_rotvec())))
+    shift = (np.asarray(c_lidar) - c_old) * 100
+    print(f'  Wrote {camera_hw}(cam{cam_idx}) calibration -> {calib_p}: rotation changed '
+          f'{turn:.2f}°, camera centre moved {np.linalg.norm(shift):.1f} cm '
+          f'(fwd {shift[0]:+.1f}, left {shift[1]:+.1f}, up {shift[2]:+.1f})')
+    return calib_p
 
 
 def _verify_export(sparse_dir):
@@ -775,6 +687,26 @@ def _verify_export(sparse_dir):
 # Main
 # ---------------------------------------------------------------------------
 
+def _finish(session_path, ok, status, reason=None, report=None):
+    """Record the outcome in colmap/calibrate_rig_report.json and rebuild
+    colmap.zip. The export writes the zip before this script runs, so without
+    this the uploaded model had neither the corrected poses nor a record of
+    whether the calibration was applied. Returns ok."""
+    report = dict(report or {})
+    report['status'] = status
+    report['reason'] = reason
+    report_path = session_path / 'colmap' / 'calibrate_rig_report.json'
+    report_path.write_text(json.dumps(report, indent=2))
+    print(f'  Report: {report_path.name} ({status}{": " + reason if reason else ""})')
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from panorama_sfm_colmap import write_colmap_zip
+        write_colmap_zip(session_path)
+    except (OSError, ImportError, ValueError) as e:
+        print(f'  ⚠ Could not rebuild colmap.zip: {e}')
+    return ok
+
+
 def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
     sparse_dir = session_path / 'colmap' / 'sparse' / '0'
     if not sparse_dir.exists():
@@ -798,64 +730,19 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
         ps_data = json.loads(pose_source_f.read_text())
         if ps_data.get('pose_source') == 'lidar' and not ps_data.get('sfm'):
             print('  ✗ poses-only mode — no SfM matches to fit corrections from.')
-            return False
+            return _finish(session_path, False, 'skipped',
+                           'poses-only export: no SfM matches to fit corrections from')
     except (OSError, json.JSONDecodeError, KeyError, TypeError):
         pass
 
-    # Load LiDAR-derived centers for all images (used for gate check)
-    lidar_centers = _load_lidar_centers(session_path, images, R_ROS2COLMAP)
-    print(f'  LiDAR centers loaded for {len(lidar_centers)} images')
-
-    if len(lidar_centers) < 3:
-        print('  ✗ Too few LiDAR centers — skipping calibration')
-        return False
-
-    # Partition images by camera body — include ALL bodies including OAK-1.
-    # OAK-1 is the rig's reference sensor; its correction must be applied to
-    # its images just like any other body. Previously OAK-1 was excluded
-    # because it was "inserted at LiDAR poses", but the match-based fit works
-    # from image matches, not from center alignment, so it can see OAK-1's
-    # rotation error directly from OAK-1↔360 matches.
-    body_ids: dict[tuple, list[int]] = {}
-    for iid, img in images.items():
-        if iid not in lidar_centers:
-            continue
-        name = img['name']
-        sf = name.split('/')[0]
-        cam_idx = 0
-        if '_cam' in sf:
-            try:
-                cam_idx = int(sf.split('_cam')[-1])
-            except (ValueError, IndexError):
-                pass
-        body = _body_for_image(name, session_path)
-        body_ids.setdefault((body, cam_idx), []).append(iid)
-
-    body_ids_summary = ', '.join(
-        f'{b}(cam{ci}): {len(ids)}' for (b, ci), ids in body_ids.items())
-    print(f'  Camera bodies: {body_ids_summary}')
-
-    # Build fresh LiDAR baseline poses (trajectory + calibration, no previous
-    # corrections).  The fit uses images.bin poses for triangulation (inliers
-    # were verified against those), but the final corrected poses are written
-    # as: LiDAR_baseline + fitted_correction.  This makes every run produce
-    # the same absolute result regardless of what was previously in images.bin.
-    lidar_poses = _build_lidar_poses(session_path, images)
-    n_lidar = sum(1 for iid in lidar_poses if iid in images)
-    print(f'  Built fresh LiDAR baseline for {n_lidar} images')
-
-    # images_work: copy of images used for the iterative fit.
-    # MUST use the original pipeline poses (from when features were extracted)
-    # because the two_view_geometries inliers were verified against those poses.
-    # Triangulating from different poses produces garbage 3D points.
-    #
-    # On the first run, save the pipeline images.bin as images_pipeline.bin.
-    # On subsequent runs, restore from that backup so the fit always starts
-    # from the same baseline regardless of what calibrate_rig wrote previously.
+    # images_pipeline: the exported poses. Every run fits against them and
+    # applies its correction to them, so a re-run gives the same result. The
+    # first run saves them (the export removes the copy when it writes a new
+    # model); later runs restore them, since images.bin then holds a
+    # previous run's output.
     import copy as _copy
     pipeline_bin = sparse_dir / 'images_pipeline.bin'
     if not pipeline_bin.exists():
-        # First run: save current images.bin as the pipeline baseline
         import shutil as _shutil
         _shutil.copy2(str(images_bin), str(pipeline_bin))
         print(f'  Saved pipeline baseline to {pipeline_bin.name}')
@@ -863,21 +750,33 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
     else:
         images_pipeline = _read_images_bin(pipeline_bin)
         print(f'  Loaded pipeline baseline from {pipeline_bin.name} ({len(images_pipeline)} images)')
+
+    # LiDAR pose and camera of every image's scan
+    lidar = _load_image_lidar(session_path, images_pipeline)
+    print(f'  LiDAR poses loaded for {len(lidar)} images')
+    if len(lidar) < 3:
+        print('  ✗ Too few LiDAR poses — skipping calibration')
+        return _finish(session_path, False, 'skipped', f'only {len(lidar)} images with a LiDAR pose')
+
+    # Partition images by camera, OAK-1 included: the match-based fit sees
+    # its rotation error directly from OAK-1 <-> 360 matches.
+    body_ids: dict[tuple, list[int]] = {}
+    for iid, fr in lidar.items():
+        body_ids.setdefault(fr['key'], []).append(iid)
+    print('  Camera bodies: ' + ', '.join(
+        f'{_key_label(k)}: {len(ids)}' for k, ids in sorted(body_ids.items())))
+
     images_work = _copy.deepcopy(images_pipeline)
 
     # Estimate corrections from image matches with LiDAR poses fixed.
-    # Iterate: apply correction, re-triangulate from updated poses, re-fit.
-    # One pass undershoots because two_view_geometries inliers were filtered
-    # against the original (wrong) poses, so matches that already agree with
-    # the wrong poses dominate and the fit shrinks toward zero.
-    # Iterating re-triangulates from the corrected poses each round, which
-    # progressively admits matches that were previously outliers.
-    # Stop when the largest per-body correction angle drops below 0.05°.
+    # Iterate: apply the correction, re-fit from the corrected poses (the
+    # fit is non-linear and starts each time from zero). Stop when the
+    # largest per-body correction angle drops below 0.05°.
     db_path = session_path / 'colmap' / 'database.db'
-    MAX_ITER_ERP  = 8   # ERP cameras converge in ~6-7 iterations from pipeline baseline
+    MAX_ITER_ERP  = 8   # ERP cameras converge in 2-4 iterations
     MAX_ITER_OAK1 = 10  # OAK-1 oscillates; more damped steps needed to settle
     CONVERGE_DEG = 0.05
-    accumulated_corrections: dict[tuple, tuple] = {}  # (body, ci) -> (R, t, angle, t_cm)
+    accumulated_corrections: dict[tuple, tuple] = {}  # key -> (D, d, angle, t_cm)
 
     # Two-phase iteration:
     # Phase 1 — fit ERP cameras (X5, X3) first.  Their matches are dense and
@@ -885,8 +784,7 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
     # Phase 2 — fit OAK-1 using the corrected ERP poses for triangulation.
     #   OAK-1 has only 15 images and its matches are against the 360 tiles;
     #   triangulating from already-corrected ERP poses gives much cleaner geometry.
-    #   OAK-1 uses damped steps (damp=0.5) to prevent oscillation overshoot:
-    #   per-iteration corrections of ~1-3° accumulate to >25 cm without damping.
+    #   OAK-1 uses damped steps to prevent oscillation overshoot.
     erp_keys  = {k for k in body_ids if k[0] != 'oak1'}
     oak1_keys = {k for k in body_ids if k[0] == 'oak1'}
 
@@ -899,11 +797,9 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
         phase_corrections: dict[tuple, tuple] = {}
         prev_max_angles: list[float] = []
         for _iter in range(max_iter):
-            iter_corrections = _fit_correction_from_matches(
-                db_path, images_work, lidar_centers, session_path=session_path)
-            # Keep only corrections for target_keys
+            iter_corrections = _fit_correction_from_matches(db_path, images_work, lidar)
             iter_corrections = {k: v for k, v in iter_corrections.items()
-                                 if k in target_keys}
+                                if k in target_keys}
             if not iter_corrections:
                 print(f'  {label} iteration {_iter+1}: no corrections found')
                 break
@@ -911,40 +807,20 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
             max_angle = max(angle for _, _, angle, _ in iter_corrections.values())
             print(f'  {label} iteration {_iter+1}: max correction {max_angle:.3f}°')
 
-            for key, (R_inc, t_inc, angle_inc, t_cm_inc) in iter_corrections.items():
-                # Apply damping: scale rotvec and translation
+            for key, (D_inc, d_inc, _, _) in iter_corrections.items():
                 if damp < 1.0:
-                    rv = Rotation.from_matrix(R_inc).as_rotvec()
-                    R_inc = Rotation.from_rotvec(rv * damp).as_matrix()
-                    t_inc = t_inc * damp
-                    angle_inc = float(np.degrees(np.linalg.norm(rv * damp)))
-                    t_cm_inc  = float(np.linalg.norm(t_inc) * 100)
-
-                if key in phase_corrections:
-                    R_prev, t_prev, _, _ = phase_corrections[key]
-                    R_total = R_inc @ R_prev
-                    t_total = R_inc @ t_prev + t_inc
-                    angle_total = float(np.degrees(np.linalg.norm(
-                        Rotation.from_matrix(R_total).as_rotvec())))
-                    t_cm_total = float(np.linalg.norm(t_total) * 100)
-                    phase_corrections[key] = (R_total, t_total, angle_total, t_cm_total)
-                else:
-                    phase_corrections[key] = (R_inc, t_inc, angle_inc, t_cm_inc)
-
-            # Apply (damped) incremental correction to working copy
-            for key, (R_inc_orig, t_inc_orig, _, _) in iter_corrections.items():
-                if damp < 1.0:
-                    rv = Rotation.from_matrix(R_inc_orig).as_rotvec()
-                    R_apply = Rotation.from_rotvec(rv * damp).as_matrix()
-                    t_apply = t_inc_orig * damp
-                else:
-                    R_apply, t_apply = R_inc_orig, t_inc_orig
-                body_key, ci_key = key
-                ids = [iid for iid, img in images_work.items()
-                       if _body_for_image(img['name'], session_path) == body_key
-                       and (int(img['name'].split('/')[0].split('_cam')[-1])
-                            if '_cam' in img['name'].split('/')[0] else 0) == ci_key]
-                _apply_correction_to_images(images_work, R_apply, t_apply, ids)
+                    D_inc = Rotation.from_rotvec(
+                        Rotation.from_matrix(D_inc).as_rotvec() * damp).as_matrix()
+                    d_inc = d_inc * damp
+                # Successive corrections compose in the body frame:
+                # images_work = pipeline (D_prev, d_prev), then (D_inc, d_inc)
+                D_prev, d_prev = phase_corrections.get(key, (np.eye(3), np.zeros(3), 0, 0))[:2]
+                D_tot, d_tot = D_prev @ D_inc, d_prev + d_inc
+                phase_corrections[key] = (
+                    D_tot, d_tot,
+                    float(np.degrees(np.linalg.norm(Rotation.from_matrix(D_tot).as_rotvec()))),
+                    float(np.linalg.norm(d_tot) * 100))
+                _apply_correction_to_images(images_work, D_inc, d_inc, body_ids[key], lidar)
 
             if max_angle < CONVERGE_DEG:
                 print(f'  {label} converged after {_iter+1} iterations')
@@ -964,88 +840,57 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
 
     # Phase 1: ERP cameras (full step, up to 8 iterations)
     if erp_keys:
-        erp_corrections = _run_phase(erp_keys, 'ERP', damp=1.0, max_iter=MAX_ITER_ERP)
-        accumulated_corrections.update(erp_corrections)
+        accumulated_corrections.update(_run_phase(erp_keys, 'ERP', damp=1.0, max_iter=MAX_ITER_ERP))
 
-    # Phase 2: OAK-1 (0.3x damping to prevent translation overshoot;
-    # known lever arm is ~15 cm but 0.5x damping accumulated 36 cm over 10 iters)
+    # Phase 2: OAK-1 (0.3x damping to prevent overshoot)
     if oak1_keys:
-        oak1_corrections = _run_phase(oak1_keys, 'OAK-1', damp=0.3, max_iter=MAX_ITER_OAK1)
-        accumulated_corrections.update(oak1_corrections)
+        accumulated_corrections.update(_run_phase(oak1_keys, 'OAK-1', damp=0.3, max_iter=MAX_ITER_OAK1))
 
     corrections = accumulated_corrections
+    corrections_report = {
+        _key_label(k): {'rotation_deg': angle, 'centre_shift_cm': t_cm,
+                        'centre_shift_lidar_cm': [float(v) for v in d * 100]}
+        for k, (_, d, angle, t_cm) in corrections.items()}
 
     if not corrections:
         print('  ✗ No match-based corrections computed — keeping original poses')
-        return False
+        return _finish(session_path, False, 'flagged', 'no match-based corrections')
 
     # Gate: if any camera exceeds the threshold, reject ALL corrections.
-    # OAK-1 has a known large offset (~4.5°, ~15 cm) so use a wider gate for it.
+    # 10° / 30 cm for the 360 cameras (the X3's calibration has needed ~5° and
+    # ~20 cm), 12° / 40 cm for the OAK-1.
     gate_passed = True
-    for key, (R_corr, t_corr, angle, t_cm) in list(corrections.items()):
-        body = key[0]
-        angle_limit = 12.0 if body == 'oak1' else 5.0
-        t_limit     = 40.0 if body == 'oak1' else 20.0
+    for key, (_, _, angle, t_cm) in corrections.items():
+        angle_limit = 12.0 if key[0] == 'oak1' else 10.0
+        t_limit     = 40.0 if key[0] == 'oak1' else 30.0
         if angle > angle_limit:
-            print(f'  ✗ {body}(cam{key[1]}) {angle:.2f}° exceeds {angle_limit}° gate — rejecting all')
+            print(f'  ✗ {_key_label(key)} {angle:.2f}° exceeds {angle_limit}° gate — rejecting all')
             gate_passed = False
             break
         if t_cm > t_limit:
-            print(f'  ✗ {body}(cam{key[1]}) {t_cm:.1f}cm exceeds {t_limit}cm gate — rejecting all')
+            print(f'  ✗ {_key_label(key)} {t_cm:.1f}cm exceeds {t_limit}cm gate — rejecting all')
             gate_passed = False
             break
 
     if not gate_passed:
         print('  ✗ Gate failed — keeping original poses')
-        return False
+        return _finish(session_path, False, 'flagged',
+                       'a correction exceeds its limit (360 cameras 10° / 30 cm, OAK-1 12° / 40 cm)',
+                       {'corrections': corrections_report})
 
     if dry_run:
         print('  Dry run — no files written')
         return True
 
-    # Apply accumulated corrections to images.bin poses.
-    # To prevent compounding across re-runs, we first undo any correction
-    # that was applied in the previous run (stored in the report), then apply
-    # the new correction.  This makes the result absolute: every run produces
-    # images.bin = images.bin_original + new_correction.
-    prev_report_path = session_path / 'colmap' / 'calibrate_rig_report.json'
-    prev_corrections: dict[str, tuple] = {}  # 'body(camN)' -> (R_prev, t_prev)
-    try:
-        prev_report = json.loads(prev_report_path.read_text())
-        import sys as _sys
-        _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-        from scipy.spatial.transform import Rotation as _Rot2
-        for key_str, vals in prev_report.get('corrections', {}).items():
-            # We stored angle/t_cm but not the actual R/t vectors.
-            # Instead, undo by re-reading the LiDAR baseline and comparing
-            # to current images.bin to extract the previously-applied correction.
-            pass  # handled below via LiDAR baseline
-    except (OSError, json.JSONDecodeError, KeyError, TypeError):
-        pass
-
-    # Apply corrections to images.bin poses directly.
-    # The LiDAR baseline is used only to detect and undo previous corrections:
-    # for each image, the previously-applied correction = images.bin_pose - lidar_baseline_pose.
-    # We undo that, then apply the new correction.
-    for key, (R_corr, t_corr, _, _) in corrections.items():
-        body_key, ci_key = key
-        ids = []
-        for iid, img in images.items():
-            sf = img['name'].split('/')[0]
-            ci = int(sf.split('_cam')[-1]) if '_cam' in sf else 0
-            if _body_for_image(img['name'], session_path) == body_key and ci == ci_key:
-                ids.append(iid)
-        # Step 1: reset to LiDAR baseline (undo any previous correction)
-        for iid in ids:
-            lp = lidar_poses.get(iid)
-            if lp is not None:
-                images[iid]['qvec'] = lp['qvec'].copy()
-                images[iid]['tvec'] = lp['tvec'].copy()
-        # Step 2: apply new correction on top of clean LiDAR baseline
-        _apply_correction_to_images(images, R_corr, t_corr, ids)
-
-    _write_images_bin(images_bin, images)
-    print(f'  Updated images.bin ({len(images)} images)')
+    # Apply the corrections to the exported poses (what they were fitted
+    # against). This used to reset each image to a pose rebuilt from the
+    # trajectory, which left out the cube-face rotation: every tile of a
+    # panorama got the panorama's orientation.
+    images_out = _copy.deepcopy(images_pipeline)
+    for key, (D, d, _, _) in corrections.items():
+        _apply_correction_to_images(images_out, D, d, body_ids[key], lidar)
+    _write_images_bin(images_bin, images_out)
+    print(f'  Updated images.bin ({len(images_out)} images)')
 
     # Rebuild rigs.bin / frames.bin from the corrected poses. Each camera body
     # got its own correction, so a frame shared by several cameras needs new
@@ -1060,29 +905,29 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
             print(f'  ✗ {_err}')
         if not rig_ok:
             print('  ✗ The rebuilt rig does not reproduce the corrected poses')
-            return False
+            return _finish(session_path, False, 'failed',
+                           'the rebuilt rig does not reproduce the corrected poses')
         print('  Rebuilt rigs.bin and frames.bin from the corrected poses')
 
-    # Write report
     report = {
-        'method': 'match_reprojection_iterative',
-        'corrections': {
-            f'{b}(cam{ci})': {'rotation_deg': angle, 'translation_cm': t_cm}
-            for (b, ci), (_, _, angle, t_cm) in corrections.items()
-        },
-        'n_images_by_body': {
-            f'{b}(cam{ci})': len(ids) for (b, ci), ids in body_ids.items()
-        },
+        'method': 'match_reprojection_iterative_lidar_frame',
+        'corrections': corrections_report,
+        'n_images_by_body': {_key_label(k): len(ids) for k, ids in body_ids.items()},
         'gate_passed': gate_passed,
     }
-    report_path = session_path / 'colmap' / 'calibrate_rig_report.json'
-    report_path.write_text(json.dumps(report, indent=2))
-    print(f'  Report: {report_path.name}')
 
-    # Optionally write corrections back to calibration YAMLs
+    # Optionally write each corrected calibration to its YAML
     if write_calib:
-        for (body, cam_idx), (R_corr, _, angle, _) in corrections.items():
-            _write_calib_correction(session_path, R_corr, body, cam_idx)
+        written = {}
+        for key, (D, d, _, _) in corrections.items():
+            R_cl, c, spread, c_spread = _implied_calibration(images_pipeline, lidar, body_ids[key])
+            if spread > 0.5 or c_spread > 0.05:
+                print(f'  ⚠ {_key_label(key)}: the exported poses do not share one calibration '
+                      f'(spread {spread:.2f}°, {c_spread * 100:.1f} cm; bundle-adjusted?) — '
+                      'writing the mean')
+            path = _write_calib_correction(key[0], key[1], R_cl @ D, c + d)
+            written[_key_label(key)] = str(path) if path else None
+        report['calibration_written'] = written
 
     # Re-render depth images LAST, from the final corrected images.bin.
     # Depth must be rendered after all pose corrections are applied so the
@@ -1091,14 +936,14 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
     _rerender_depth(session_path, sparse_dir)
 
     print('✓ Rig calibration complete')
-    return True
+    return _finish(session_path, True, 'applied', None, report)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('session_dir')
     parser.add_argument('--write-calib', action='store_true',
-                        help='Write X5 correction back to calibration YAML')
+                        help="Write each camera's corrected calibration to its calibration YAML")
     parser.add_argument('--dry-run', action='store_true',
                         help='Compute corrections but do not write any files')
     args = parser.parse_args()
