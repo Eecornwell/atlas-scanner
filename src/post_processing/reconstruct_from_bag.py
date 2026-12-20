@@ -463,10 +463,11 @@ def _reconstruct_stationary(session_path, per_scan_bags, camera_mode, lidar_wind
 
             scan_dirs_with_insp = [sd for sd in sorted(session_path.glob('fusion_scan_*'))
                                    if sd.is_dir() and next(sd.glob('*.insp'), None)]
-            n_w = min(len(scan_dirs_with_insp), 4, _os2.cpu_count() or 4)
-            with _cf2.ThreadPoolExecutor(max_workers=n_w) as pool:
-                list(pool.map(_stitch_one, scan_dirs_with_insp))
-            print(f'  Stitched {len(scan_dirs_with_insp)} scans')
+            if scan_dirs_with_insp:
+                n_w = min(len(scan_dirs_with_insp), 4, _os2.cpu_count() or 4)
+                with _cf2.ThreadPoolExecutor(max_workers=n_w) as pool:
+                    list(pool.map(_stitch_one, scan_dirs_with_insp))
+                print(f'  Stitched {len(scan_dirs_with_insp)} scans')
 
         # Generate masked images and run exact-match coloring
         subprocess.run(

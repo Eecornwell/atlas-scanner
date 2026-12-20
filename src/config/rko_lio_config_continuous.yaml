@@ -19,7 +19,6 @@ extrinsic_imu2base_quat_xyzw_xyz: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
 extrinsic_lidar2base_quat_xyzw_xyz: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
 
 voxel_size: 0.15             # reduced from 0.2: 20Hz frames have half the points so smaller voxels maintain ICP density
-max_points_per_voxel: 10
 max_range: 20.0
 min_range: 0.3
 max_correspondance_distance: 0.75  # 5x voxel_size

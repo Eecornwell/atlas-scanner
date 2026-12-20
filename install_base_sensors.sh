@@ -34,7 +34,7 @@ sudo apt-add-repository -y "deb https://apt.kitware.com/ubuntu/ $(lsb_release -c
 
 # Install dependencies
 sudo apt-get update
-sudo apt-get install -y libgoogle-glog-dev libgflags-dev libatlas-base-dev libeigen3-dev libsuitesparse-dev software-properties-common lsb-release python3-sensor-msgs python3-opencv ros-humble-rosbag2-transport ffmpeg ros-humble-robot-localization ros-humble-topic-tools ros-humble-cartographer ros-humble-cartographer-ros ros-humble-slam-toolbox ros-humble-pointcloud-to-laserscan ros-humble-cv-bridge ros-humble-vision-opencv libopencv-* libomp-dev libboost-all-dev libglm-dev libglfw3-dev libpng-dev libjpeg-dev ros-humble-ament-cmake-auto ros-humble-rosidl-default-generators ros-humble-pcl-conversions ros-humble-ament-lint-auto ros-humble-ament-lint-common ros-humble-rosbag2 ros-humble-camera-info-manager ros-humble-imu-tools ros-humble-launch ros-humble-launch-ros ros-humble-launch-xml ros-humble-launch-yaml ros-humble-ros2launch ros-humble-rviz2 ros-humble-ros2topic nlohmann-json3-dev ros-humble-ros2run python3-rosdep ros-humble-rosbag2-cpp colmap
+sudo apt-get install -y libgoogle-glog-dev libgflags-dev libatlas-base-dev libeigen3-dev libsuitesparse-dev software-properties-common lsb-release python3-sensor-msgs python3-opencv ros-humble-rosbag2-transport ffmpeg ros-humble-robot-localization ros-humble-topic-tools ros-humble-cartographer ros-humble-cartographer-ros ros-humble-slam-toolbox ros-humble-pointcloud-to-laserscan ros-humble-cv-bridge ros-humble-vision-opencv libopencv-* libomp-dev libboost-all-dev libglm-dev libglfw3-dev libpng-dev libjpeg-dev ros-humble-ament-cmake-auto ros-humble-rosidl-default-generators ros-humble-pcl-conversions ros-humble-ament-lint-auto ros-humble-ament-lint-common ros-humble-rosbag2 ros-humble-camera-info-manager ros-humble-imu-tools ros-humble-launch ros-humble-launch-ros ros-humble-launch-xml ros-humble-launch-yaml ros-humble-ros2launch ros-humble-rviz2 ros-humble-ros2topic nlohmann-json3-dev ros-humble-ros2run python3-rosdep ros-humble-rosbag2-cpp colmap robin-map-dev ros-humble-sophus ros-humble-point-cloud-transport ros-humble-point-cloud-interfaces
 
 # Install cmake (Kitware repo already added above; just install the keyring and cmake)
 sudo apt install -y kitware-archive-keyring
@@ -104,7 +104,7 @@ if [ ! -d "livox_ros_driver2" ]; then
   git clone https://github.com/Livox-SDK/livox_ros_driver2.git
 fi
 cd ~/atlas_ws/src/livox_ros_driver2
-git reset --hard '6b9356cadf77084619ba406e6a0eb41163b08039'
+git reset --hard '21445540f0d100dc86a7e6df312dd70bbdb4afdf'
 # Set LiDAR point cloud publish frequency to 25 Hz
 sed -i 's/^publish_freq  = .*/publish_freq  = 25.0/' ~/atlas_ws/src/livox_ros_driver2/launch_ROS2/rviz_MID360_launch.py
 # Set xfer_format=0 (PointCloud2) — upstream default is 1 (Livox custom format)
@@ -117,7 +117,7 @@ if [ ! -d "Livox-SDK2" ]; then
   git clone https://github.com/Livox-SDK/Livox-SDK2.git
 fi
 cd ~/atlas_ws/Livox-SDK2
-git reset --hard '6a940156dd7151c3ab6a52442d86bc83613bd11b'
+git reset --hard 'c0796f04c143143899c87a773d9f6b7136453c0b'
 find ~/atlas_ws/Livox-SDK2 -name "CMakeLists.txt" -exec sed -i 's/cmake_minimum_required(VERSION 3.0)/cmake_minimum_required(VERSION 3.10)/' {} +
 mkdir -p build
 cd build
@@ -136,7 +136,9 @@ wget --referer="https://www.livoxtech.com/" \
 unzip "LivoxViewer2 for Ubuntu v2.3.0.zip"
 cd "LivoxViewer2 for Ubuntu v2.3.0"
 chmod 777 LivoxViewer2.sh
-rm -rf 'LivoxViewer2 for Ubuntu v2.3.0.zip'
+cd ..
+rm -f 'LivoxViewer2 for Ubuntu v2.3.0.zip'
+cd "LivoxViewer2 for Ubuntu v2.3.0"
 wget --referer="https://www.livoxtech.com/" \
   --user-agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36" \
   "https://terra-1-g.djicdn.com/65c028cd298f4669a7f0e40e50ba1131/Mid360/20241115/LIVOX_MID360_FW_v13.18.0237.bin"
@@ -150,6 +152,8 @@ echo ""
 # Build ROS2 packages
 cd ~/atlas_ws
 sudo rosdep init || true
+# Fix rospkg version mismatch (OS_OPENEULER missing from older rospkg)
+pip3 install --upgrade rospkg --quiet
 rosdep update
 source /opt/ros/humble/setup.bash
 ln -sf ~/atlas_ws/src/livox_ros_driver2/package_ROS2.xml ~/atlas_ws/src/livox_ros_driver2/package.xml

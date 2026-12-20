@@ -39,7 +39,7 @@ if [ ! -d "rko_lio" ]; then
   git clone https://github.com/PRBonn/rko_lio.git
 fi
 cd ~/atlas_ws/src/rko_lio
-git reset --hard '2363d1f55d3a7db4ff1a1266e35ad84e81069728'
+git reset --hard '500d61627a72e6a40fd18574a6d45fe836afc623'
 
 # Clone Direct Visual Lidar Calibration ROS package
 cd ~/atlas_ws/src
@@ -103,7 +103,7 @@ if [ ! -d "iridescence" ]; then
   git clone https://github.com/koide3/iridescence --recursive
 fi
 cd ~/atlas_ws/iridescence
-git reset --hard 'de083e26c7b27c14f4de37292decca9a18957fef'
+git reset --hard '839cdc62a9abe0cffa2712b279c14185a34cc4c9'
 mkdir -p build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
 make -j2
@@ -193,12 +193,12 @@ EOF
 sed -i "s|/home/orion|$HOME|g" "$DESKTOP_FILE"
 chmod +x "$DESKTOP_FILE"
 chmod +x "$HOME/atlas_ws/src/atlas-scanner/src/run_gui.sh"
+chmod +x "$HOME/atlas_ws/src/atlas-scanner/src/atlas_fusion_capture.sh"
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 
 # Also copy to Desktop for easy access
-if [ -d "$HOME/Desktop" ]; then
-  cp "$DESKTOP_FILE" "$HOME/Desktop/ATLAS.desktop"
-  chmod +x "$HOME/Desktop/ATLAS.desktop"
-  gio set "$HOME/Desktop/ATLAS.desktop" metadata::trusted true 2>/dev/null || true
-fi
+mkdir -p "$HOME/Desktop"
+cp "$DESKTOP_FILE" "$HOME/Desktop/ATLAS.desktop"
+chmod +x "$HOME/Desktop/ATLAS.desktop"
+gio set "$HOME/Desktop/ATLAS.desktop" metadata::trusted true 2>/dev/null || true
 echo "  ✓ ATLAS launcher installed (search 'ATLAS' in applications menu)"

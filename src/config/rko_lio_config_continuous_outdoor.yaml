@@ -21,7 +21,6 @@ extrinsic_lidar2base_quat_xyzw_xyz: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
 
 voxel_size: 0.3              # larger voxel: outdoor sparse geometry, reduces false
                              # correspondences on repetitive flat surfaces
-max_points_per_voxel: 20     # doubled: retain more points per voxel for outdoor sparse scenes
 max_range: 20.0              # tightened from 25m: long-range returns (>20m outdoors) are
                              # dominated by moving objects and sparse noise that corrupt ICP
 min_range: 0.5               # raised: near-field returns from operator legs/body cause
