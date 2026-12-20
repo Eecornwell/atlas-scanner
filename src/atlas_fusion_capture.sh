@@ -633,12 +633,17 @@ print(d.get('cameras',{}).get(f'cam_{sys.argv[1]}',{}).get('camera_hw',''))
                 # calibrate_rig needs SfM poses — force --sfm
                 _colmap_args="$_colmap_args --sfm"
             fi
-            python3 "$ROS_WS_DIR/src/atlas-scanner/src/post_processing/panorama_sfm_colmap.py" "$SCAN_DIR" $_colmap_args
-            if [ "$CALIBRATE_RIG" = "true" ]; then
-                echo "Running rig calibration (LiDAR-referenced extrinsic correction)..."
-                _cal_args=""
-                [ "${CALIBRATE_RIG_WRITE_CALIB:-false}" = "true" ] && _cal_args="--write-calib"
-                python3 "$ROS_WS_DIR/src/atlas-scanner/src/post_processing/calibrate_rig.py" "$SCAN_DIR" $_cal_args
+            # Rig calibration only on a fresh export: after a failed export,
+            # colmap/ still holds the previous one.
+            if python3 "$ROS_WS_DIR/src/atlas-scanner/src/post_processing/panorama_sfm_colmap.py" "$SCAN_DIR" $_colmap_args; then
+                if [ "$CALIBRATE_RIG" = "true" ]; then
+                    echo "Running rig calibration (LiDAR-referenced extrinsic correction)..."
+                    _cal_args=""
+                    [ "${CALIBRATE_RIG_WRITE_CALIB:-false}" = "true" ] && _cal_args="--write-calib"
+                    python3 "$ROS_WS_DIR/src/atlas-scanner/src/post_processing/calibrate_rig.py" "$SCAN_DIR" $_cal_args
+                fi
+            else
+                echo "⚠ COLMAP export failed — rig calibration skipped"
             fi
         fi
 

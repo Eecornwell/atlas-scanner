@@ -371,6 +371,7 @@ cameras:
 **Notes:**
 - `cam_0` is the primary reference camera. Secondary cameras (`cam_1`, `cam_2`) have color profiles applied to match it.
 - Each camera needs its own calibration run (see [ERP–LiDAR Calibration](#erp-lidar-calibration)) with only that camera connected, using its `mask_calibration` mask.
+- In the GUI **Calibration** tab, the **Camera** dropdown is the slot whose files every step reads and writes (seed, mask, result, overlay). With **Cameras** set to 1 it offers only the slot of the **Camera HW** selected in Controls (an X3-only session: `cam_1`). The tab refuses to seed or apply a calibration when the selected session has no images from that slot's camera.
 - The `settings` block overrides per-model defaults from `config/camera_models/*.yaml` to ensure consistent exposure across mixed hardware.
 
 ---

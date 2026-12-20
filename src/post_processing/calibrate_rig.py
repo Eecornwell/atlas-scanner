@@ -860,11 +860,18 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
     # 10° / 30 cm for the 360 cameras (the X3's calibration has needed ~5° and
     # ~20 cm), 12° / 40 cm for the OAK-1.
     gate_passed = True
+    gate_reason = 'a correction exceeds its limit (360 cameras 10° / 30 cm, OAK-1 12° / 40 cm)'
     for key, (_, _, angle, t_cm) in corrections.items():
         angle_limit = 12.0 if key[0] == 'oak1' else 10.0
         t_limit     = 40.0 if key[0] == 'oak1' else 30.0
         if angle > angle_limit:
             print(f'  ✗ {_key_label(key)} {angle:.2f}° exceeds {angle_limit}° gate — rejecting all')
+            if angle > 45.0:
+                # Calibration errors are a few degrees; this is the camera
+                # posed with another camera's calibration.
+                gate_reason = (f'{_key_label(key)} needs a {angle:.0f}° correction: its '
+                               f"calibration file probably holds another camera's calibration")
+                print(f'  ✗ {gate_reason}')
             gate_passed = False
             break
         if t_cm > t_limit:
@@ -874,8 +881,7 @@ def calibrate_rig_lidar(session_path, dry_run=False, write_calib=False):
 
     if not gate_passed:
         print('  ✗ Gate failed — keeping original poses')
-        return _finish(session_path, False, 'flagged',
-                       'a correction exceeds its limit (360 cameras 10° / 30 cm, OAK-1 12° / 40 cm)',
+        return _finish(session_path, False, 'flagged', gate_reason,
                        {'corrections': corrections_report})
 
     if dry_run:

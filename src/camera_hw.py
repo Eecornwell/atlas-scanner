@@ -225,3 +225,34 @@ def cam_index_for_scan(scan_dir) -> int:
         return sdk_index
     except (ValueError, OSError):
         return 0
+
+
+def calibration_key_for_scan(scan_dir, session_path) -> tuple:
+    """Return (camera_hw, cam_index) of the calibration a scan is posed with,
+    i.e. calibration_path(camera_hw, cam_index).
+
+    In a single-camera session (every scan has the same .cam_index, or none)
+    the camera is the session's (session_config.json camera_hw). In a
+    multi-camera session it is the camera of the multi_camera.yaml slot that
+    the scan's .cam_index resolves to (by serial when it has one). The COLMAP
+    export, calibrate_rig.py and the GUI calibration tab all use this rule.
+    """
+    hw = camera_hw_for_session(session_path)
+    cam_idx = cam_index_for_scan(scan_dir)
+    indices = set()
+    for sd in Path(scan_dir).parent.glob('fusion_scan_*'):
+        try:
+            parts = (sd / '.cam_index').read_text().strip().split()
+            if parts:
+                indices.add(int(parts[0]))
+        except (OSError, ValueError):
+            continue
+    if len(indices) > 1:
+        try:
+            mc = yaml.safe_load((_SRC / 'config' / 'multi_camera.yaml').read_text()) or {}
+            slot_hw = mc.get('cameras', {}).get(f'cam_{cam_idx}', {}).get('camera_hw', '')
+            if slot_hw:
+                hw = slot_hw
+        except (OSError, yaml.YAMLError, AttributeError, TypeError):
+            pass
+    return hw, cam_idx

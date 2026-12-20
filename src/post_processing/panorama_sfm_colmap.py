@@ -102,40 +102,58 @@ def _load_calibration(session_path=None):
 
 
 def _calibration_key_for_scan(scan_dir, session_path):
-    """Return (camera_hw, cam_index) of the calibration a scan's poses use:
-    the session's camera in a single-camera session; in a multi-camera
-    session, the camera of the multi_camera.yaml slot that .cam_index
-    resolves to (by serial when it has one)."""
+    """(camera_hw, cam_index) of the calibration a scan's poses use; see
+    camera_hw.calibration_key_for_scan."""
     import sys as _sys
     _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from camera_hw import camera_hw_for_session, cam_index_for_scan
-    session_hw = camera_hw_for_session(session_path)
-    cam_idx = cam_index_for_scan(scan_dir)
-    hw = session_hw
+    from camera_hw import calibration_key_for_scan
+    return calibration_key_for_scan(scan_dir, session_path)
 
+
+# A calibration's rotation is within a few degrees of the truth, and the
+# mounting_orientation values in multi_camera.yaml are within ~10° of the
+# calibrations. Another camera's calibration is 90° or more away.
+CALIB_MOUNTING_MAX_DEG = 45.0
+
+
+def _check_calibrations_against_mounting(session_path):
+    """Return an error for each calibration this session's scans would be
+    posed with whose rotation is more than CALIB_MOUNTING_MAX_DEG from that
+    camera's mounting_orientation in multi_camera.yaml: a file holding
+    another camera's calibration. An X3 calibration in the X5's file posed
+    every X5 tile ~95° wrong; the export, the BA check (camera centres only)
+    and the export verification all passed it."""
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from camera_hw import calibration_path, load_calibration_transform
     mc_path = Path(__file__).resolve().parent.parent / 'config' / 'multi_camera.yaml'
-    if mc_path.exists():
+    try:
+        cameras = (yaml.safe_load(mc_path.read_text()) or {}).get('cameras', {})
+    except (OSError, yaml.YAMLError, AttributeError):
+        return []
+    keys = {_calibration_key_for_scan(sd, session_path)
+            for sd in Path(session_path).glob('fusion_scan_*') if sd.is_dir()}
+    errors = []
+    for hw, ci in sorted(keys):
+        slot = cameras.get(f'cam_{ci}', {})
+        if slot.get('camera_hw') != hw:
+            slot = next((c for c in cameras.values() if c.get('camera_hw') == hw), {})
+        mount = slot.get('mounting_orientation')
+        if not mount or len(mount) != 3:
+            continue
         try:
-            mc = yaml.safe_load(mc_path.read_text()) or {}
-            cameras_mc = mc.get('cameras', {})
-            sibling_indices = set()
-            try:
-                for _sd in Path(scan_dir).parent.glob('fusion_scan_*'):
-                    _ci = (_sd / '.cam_index')
-                    if _ci.exists():
-                        _parts = _ci.read_text().strip().split()
-                        if _parts:
-                            sibling_indices.add(int(_parts[0]))
-            except (OSError, ValueError, IndexError):
-                pass
-            is_multi_cam_session = len(sibling_indices) > 1
-            if is_multi_cam_session:
-                slot_hw = cameras_mc.get(f'cam_{cam_idx}', {}).get('camera_hw', '')
-                if slot_hw:
-                    hw = slot_hw
-        except (OSError, KeyError, TypeError, ImportError):
-            pass
-    return hw, cam_idx
+            T, _ = load_calibration_transform(hw, ci)
+        except (OSError, yaml.YAMLError, KeyError, TypeError):
+            continue
+        R_mount = R.from_euler('xyz', [float(v) for v in mount], degrees=True).as_matrix()
+        off = float(np.degrees(np.linalg.norm(R.from_matrix(T[:3, :3] @ R_mount.T).as_rotvec())))
+        if off > CALIB_MOUNTING_MAX_DEG:
+            errors.append(
+                f'{hw} (cam_{ci}): {calibration_path(hw, ci)} is turned {off:.0f}° from the '
+                f'mounting_orientation of {hw} in multi_camera.yaml, so it holds another '
+                f"camera's calibration. Restore this camera's calibration file (or, if the "
+                f'camera was remounted, update its mounting_orientation).')
+    return errors
 
 
 def _load_calibration_for_scan(scan_dir, session_path):
@@ -2975,6 +2993,14 @@ def run_pipeline(session_dir, exhaustive=True, bundle_adjustment=False,
         # builds (the poses-only model has LiDAR points, no 2D observations).
         print("Bundle adjustment needs feature tracks: running full SfM")
         poses_only = False
+    # Stop before touching the previous export if a camera would be posed
+    # with another camera's calibration.
+    calib_errors = _check_calibrations_against_mounting(session_path)
+    if calib_errors:
+        for err in calib_errors:
+            print(f"✗ {err}")
+        print("✗ Export stopped: nothing was written")
+        return False
     colmap_dir = session_path / 'colmap'
     colmap_dir.mkdir(exist_ok=True)
     # This export replaces sparse/0. calibrate_rig.py's baseline copy of an
@@ -3569,9 +3595,12 @@ if __name__ == '__main__':
     except ValueError as e:
         print(f"Error: {e}")
         import sys; sys.exit(1)
-    run_pipeline(args.session_directory,
-                 exhaustive=args.exhaustive,
-                 bundle_adjustment=args.bundle_adjustment,
-                 lidar_voxel_size=args.lidar_voxel_size,
-                 poses_only=args.poses_only,
-                 generate_depth=args.generate_depth)
+    ok = run_pipeline(args.session_directory,
+                      exhaustive=args.exhaustive,
+                      bundle_adjustment=args.bundle_adjustment,
+                      lidar_voxel_size=args.lidar_voxel_size,
+                      poses_only=args.poses_only,
+                      generate_depth=args.generate_depth)
+    # Non-zero on failure, so the GUI and the capture scripts don't run
+    # calibrate_rig.py on the previous export.
+    import sys; sys.exit(0 if ok else 1)

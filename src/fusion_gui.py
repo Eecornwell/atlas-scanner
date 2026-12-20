@@ -893,43 +893,33 @@ class FusionCaptureGUI:
         _on_cal_cam_change()
 
         def _update_cal_cam_slots(*_):
+            # The Camera dropdown picks the multi_camera.yaml slot whose files
+            # every calibration step reads and writes (_cal_hw takes the camera
+            # from the slot). It used to offer only cam_0 for a one-camera
+            # session and label it with the Camera HW: an X3-only session
+            # showed "cam_0 (X3)" and was calibrated into cam_0, the X5's
+            # files. Offer the Camera HW's own slot, and select it.
             hw = self.camera_hw_var.get()
+            own_slot = self._cal_slot_for_hw(hw)
             if hw == 'oak1':
-                # Find the actual slot key for oak1 in multi_camera.yaml
-                _oak1_slot = 'cam_0'
-                try:
-                    import yaml as _y
-                    mc = self.script_dir / 'config' / 'multi_camera.yaml'
-                    if mc.exists() and mc.resolve().is_relative_to(self.script_dir.resolve()):
-                        cfg = _y.safe_load(open(mc))
-                        for sk, sv in cfg.get('cameras', {}).items():
-                            if sv.get('camera_hw', '') == 'oak1':
-                                _oak1_slot = sk
-                                break
-                except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-                    pass
-                slots = [_oak1_slot]
-                label = f'{_oak1_slot} (OAK-1)'
-                # Do NOT set seed fields here — _on_cal_cam_change reads them
-                # from multi_camera.yaml and is triggered by the set() below.
+                slots = [own_slot or 'cam_0']
             elif hw in ('onex2', 'x3', 'x5'):
                 # read num_cameras to know how many slots are active
                 try:
                     n = int(self.num_cameras_var.get())
                 except ValueError:
                     n = 3  # auto — show all
-                slots = [f'cam_{i}' for i in range(n)]
-                label = f'cam_0 ({hw.upper()})'
+                slots = [own_slot or 'cam_0'] if n == 1 else [f'cam_{i}' for i in range(n)]
             else:
                 slots = ['cam_0', 'cam_1', 'cam_2']
-                label = f'cam_0 ({hw.upper()})'
             self._cal_cam_combo.config(values=slots)
-            if self._cal_cam_var.get() not in slots:
-                self._cal_cam_var.set(slots[0])
+            target = own_slot if own_slot in slots else (
+                self._cal_cam_var.get() if self._cal_cam_var.get() in slots else slots[0])
+            if self._cal_cam_var.get() != target:
+                self._cal_cam_var.set(target)  # the trace updates the label and seed fields
             else:
                 # _cal_cam_var didn't change so trace won't fire — call directly
                 _on_cal_cam_change()
-            self._cal_hw_label.config(text=label)
 
         self.camera_hw_var.trace_add('write', _update_cal_cam_slots)
         self.num_cameras_var.trace_add('write', _update_cal_cam_slots)
@@ -2377,6 +2367,53 @@ class FusionCaptureGUI:
             pass
         return session_hw
 
+    def _cal_slot_for_hw(self, hw):
+        """multi_camera.yaml slot key (e.g. 'cam_1') of camera hw, or None."""
+        import yaml
+        try:
+            cfg = yaml.safe_load((self.script_dir / 'config' / 'multi_camera.yaml').read_text()) or {}
+            for key, slot in cfg.get('cameras', {}).items():
+                if slot.get('camera_hw', '') == hw:
+                    return key
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
+            pass
+        return None
+
+    def _cal_session_cameras(self, sess):
+        """Cameras (camera_hw) the session's images come from, by the rule the
+        COLMAP export poses them with (camera_hw.calibration_key_for_scan),
+        plus oak1 for scans with OAK-1 images."""
+        sys.path.insert(0, str(self.script_dir))
+        from camera_hw import calibration_key_for_scan
+        cams = set()
+        for sd in sorted(pathlib.Path(sess).glob('fusion_scan_*')):
+            if not sd.is_dir():
+                continue
+            if any(sd.glob('oak1_*.png')):
+                cams.add('oak1')
+            try:
+                cams.add(calibration_key_for_scan(sd, sess)[0])
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return cams
+
+    def _cal_wrong_camera(self, hw):
+        """Log an error and return True when the selected session has no
+        images from camera hw: calibrating would write one camera's
+        calibration into another camera's files."""
+        sess = self._pp_session()
+        if not sess or not hw:
+            return False
+        cams = self._cal_session_cameras(sess)
+        if not cams or hw in cams:
+            return False
+        self._cal_log_write(
+            f"\n[!] {pathlib.Path(sess).name} has images from "
+            f"{', '.join(sorted(c.upper() for c in cams))} only, but the Camera dropdown is "
+            f"{self._cal_cam_var.get()} ({hw.upper()}). Select the slot of the camera you are "
+            f"calibrating. Nothing was run.\n")
+        return True
+
     def _cal_combine_scans(self):
         sess = self._pp_session()
         if not sess: self._cal_log_write("\n[!] No session selected.\n"); return
@@ -2455,6 +2492,8 @@ class FusionCaptureGUI:
         src      = self._cal_src()
         sess     = self._pp_session()
         mask_file = self._cal_get_mask()
+        if self._cal_wrong_camera(hw):
+            return
         dvl = pathlib.Path.home() / 'atlas_ws/install/direct_visual_lidar_calibration/lib/direct_visual_lidar_calibration'
         output = str(pathlib.Path.home() / 'atlas_ws/output')
         erp_matcher = self.script_dir / 'calibration' / 'find_matches_superglue_erp.py'
@@ -2704,6 +2743,8 @@ class FusionCaptureGUI:
             self._cal_log_write("\n[!] Invalid numeric input in seed fields.\n")
             return
         hw = self._cal_hw()
+        if self._cal_wrong_camera(hw):
+            return
         actual_slot_idx = self._cal_cam_var.get().split('_')[1]
         try:
             import yaml as _yaml
@@ -2731,6 +2772,8 @@ class FusionCaptureGUI:
             self._cal_log_write("\n[!] No session selected.\n")
             return
         hw = self._cal_hw()
+        if self._cal_wrong_camera(hw):
+            return
         cam_idx = self._cal_cam_var.get().split('_')[1]
         env_with_idx = {**os.environ, 'ATLAS_CALIBRATION_CAM_INDEX': cam_idx}
         try:
@@ -2788,6 +2831,8 @@ class FusionCaptureGUI:
             self._cal_log_write("\n[!] No session selected.\n")
             return
         hw = self._cal_hw()
+        if self._cal_wrong_camera(hw):
+            return
         cam_idx = self._cal_cam_var.get().split("_")[1]
         # Resolve actual slot index from multi_camera.yaml (e.g. oak1=cam_3
         # but dropdown shows cam_0 for single-hw sessions).
@@ -2829,6 +2874,8 @@ class FusionCaptureGUI:
 
     def _cal_apply(self):
         hw = self._cal_hw()
+        if self._cal_wrong_camera(hw):
+            return
         actual_slot_idx = self._cal_cam_var.get().split('_')[1]
         try:
             import yaml as _yaml
