@@ -1,6 +1,6 @@
 ![Automated Terrestrial LiDAR Acquisition System](assets/media/atlas_logo_white_outline.png "ATLAS")
 # Automated Terrestrial LiDAR Acquisition System (ATLAS)
-*A low cost, DIY, open source hardware and software system for capturing physical environments using sensor fusion and a variety of 3D capture methods including terrestrial, mobile, and SLAM.*
+*A low cost, DIY, open source hardware and software system for capturing physical environments using sensor fusion and a variety of 3D capture methods including terrestrial, mobile, and SLAM in preparation for downstream processing such as 3D Gaussian Splatting and spatial intelligence tasks.*
 
 > 📱 **Looking for the iOS mobile app?** → [ATLAS Mobile Scanner](#atlas-mobile-scanner-ios)
 
