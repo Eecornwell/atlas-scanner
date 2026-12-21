@@ -1,0 +1,10 @@
+# Interpreter for align_series.py, make_gsaf_frames.py, check_gsaf_frames.py (tested: Python 3.8.3, Windows 11,
+# 2026-12-05; the same environment as separate_x5's requirements-open3d.txt).
+#   python -m pip install -r requirements.txt
+# Also needed on PATH: splat-transform (npm i -g @playcanvas/splat-transform; tested v3.3.3) for the
+# compressed PLYs and the check renders.
+numpy==1.24.4
+scipy==1.10.1
+open3d==0.19.0
+matplotlib==3.7.5
+Pillow==10.4.0

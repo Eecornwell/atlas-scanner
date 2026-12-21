@@ -1,16 +1,22 @@
-![Automated Terrestrial LiDAR Acquisition System](assets/media/atlas_logo_no_bg.png "ATLAS")
+![Automated Terrestrial LiDAR Acquisition System](assets/media/atlas_logo_white_outline.png "ATLAS")
 # Automated Terrestrial LiDAR Acquisition System (ATLAS)
-*A low cost, open source hardware and software system for capturing physical environments using sensor fusion and a variety of 3D capture methods including terrestrial and SLAM.*
+*A low cost, DIY, open source hardware and software system for capturing physical environments using sensor fusion and a variety of 3D capture methods including terrestrial, mobile, and SLAM.*
 
-## Motivation
+> 📱 **Looking for the iOS mobile app?** → [ATLAS Mobile Scanner](#atlas-mobile-scanner-ios)
+
+![ATLAS Scanner](assets/media/atlas-splat.gif "ATLAS Scanner")
+
+![ATLAS Scanner](assets/media/splat-handheld-scanner.gif "ATLAS Mobile Scanner")
+
+## ATLAS Scanner (Linux)
+
+### Motivation
 - In order to fully unlock the possibilities of 3D, a method for creating 3D content from physical spaces is needed to both test new capabilities and ingest as a new digital twin asset. Unfortunately for current 3D scanning systems, there is both a steep learning curve and a steep price (most scanners range from $1k-30k depending on hardware specifications and software licensing).
 
 - This repository aims to provide a low-cost solution (~$1100 for new sensor setup) for building, deploying, and operating a 3D scanner (built from commercial-off-the-shelf components) for scanning physical environments and outputting dense colored point clouds. This solution includes both hardware and software components, as well as a setup guide to calibrate and test the system.
   > *Note: See `Hardware Build` section below for component estimates at the time of writing this.*
 
-## Technical Approach
-
-![ATLAS Scanner](assets/media/atlas-splat.gif "ATLAS Scanner")
+### Technical Approach
 
 ![ATLAS Supported Cameras](assets/media/atlas_cameras_v1.jpeg "ATLAS Supported Cameras")
 
@@ -53,19 +59,6 @@
 
 #### OS
 - Linux Ubuntu Jammy 22.04
-
-#### TODO
-- [x] Release v1.0.0 hardware build
-- [x] Release software install guide
-- [x] Enable terrestrial mode
-- [x] Release calibration procedure
-- [x] Implement scanning progress gui
-- [x] Enable SLAM (continuous) mode
-- [ ] Release v1.0.0 code
-- [ ] Release sample dataset
-
-- [ ] Replace direct_visual_lidar_calibration feature matcher with [OpenCV 2D matcher](https://docs.opencv.org/4.x/db/dd9/group__xfeatures2d__match.html)
-- [ ] Implement remote capture capability
 
 #### Overview
 - Base System
@@ -114,20 +107,20 @@
 ![Software Screenshot](assets/media/atlas-software-screenshot.png)
 | **Feature**                         | Supported | Notes                                                                                                            |
 | ------------------------------------| --------- | ---------------------------------------------------------------------------------------------------------------- |
-| Intrinsic calibration               | No        | Currently modeling as spherical camera or pinhole, even single fisheye is projected to spherical model to maximize coverage |
+| Intrinsic calibration               | No        | Modeling as spherical camera or pinhole; single fisheye projected to spherical model to maximize coverage        |
 | Extrinsic calibration               | Yes       | Camera to lidar, dual fish-eye lens to ERP                                                                       |
-| Image acquisition                   | Yes       | Masked panos saved as 5760×2880 (`dual_fisheye`) or full ERP with rear hemisphere blanked + masked (`single_fisheye`); OAK-1 saves undistorted 4032×3040 PNGs        |
+| Image acquisition                   | Yes       | Masked panos saved as 5760×2880 (`dual_fisheye`) or full ERP with rear hemisphere blanked + masked (`single_fisheye`); OAK-1 saves undistorted 4032×3040 PNGs |
 | Point cloud acquisition             | Yes       | Raw lidar with intensity saved with pose as .ply or optionally .e57                                              |
 | Colorize point cloud                | Yes       | Projects the image onto lidar using calibration; ERP (equirectangular) for Insta360, pinhole for OAK-1          |
 | Blend panoramic image seams         | Yes       | Blend the cubemap face seams after calibration using simple weighting (Insta360 only)                            |
 | Export Colmap model files           | Yes       | Retriangulate poses, merges color pointcloud with colmap reconstructed point cloud; mixed X5+OAK-1 sessions include both camera types |
-| Record bag files                    | Yes       | Records lidar point cloud, trajectory, and images for ~4 seconds per scan (mostly used for calibration)           |
+| Record bag files                    | Yes       | Records lidar point cloud, trajectory, and images for ~4 seconds per scan (mostly used for calibration)          |
 | Record trajectory                   | Yes       | Trajectory (poses) are stored locally and updated if using ICP refinement                                        |
 | Merge scans w/ trajectory or ICP    | Yes       | Refine poses by performing pose graph based ICP, initialized from the trajectory                                 |
 | Terrestrial mode (interval scans)   | Yes       | Currently triggered with button, mostly used for calibration and debug system/sensors                            |
 | Scan progress gui                   | Yes       | Local map is updated in RVIZ and shown during scanning                                                           |
 | Slam mode (continuous scanning)     | Yes       | Automate terrestrial mode by automatically building and saving point cloud, trajectory, and images               |
-| SDK stitch mode (high-quality ERP)  | Yes       | Insta360 MediaSDK stitcher produces full ERPs from .insp raw files; works in both `dual_fisheye` and `single_fisheye` modes  |
+| SDK stitch mode (high-quality ERP)  | Yes       | Insta360 MediaSDK stitcher produces full ERPs from .insp raw files; works in both `dual_fisheye` and `single_fisheye` modes |
 | Sample gallery                      | Future    | Providing outputs to view various datasets taken with the scanner                                                |
 | Remote capture capability           | Future    | Enable ability to remotely trigger a scan on the device                                                          |
 
@@ -175,7 +168,6 @@ See [`tools/depth_enhance/`](tools/depth_enhance/) for the tool source.
 
 ### Testing and Capturing
 Please review [Running the Software documentation](docs/software-run.md)
-
 
 ### Example Results
 #### Multi-camera Color Normalization
@@ -260,3 +252,187 @@ Please review [Running the Software documentation](docs/software-run.md)
 - The trajectory recorder is given a graceful shutdown window to flush any pending scan saves before being killed
 
 - There is no thread pool or worker queue — OS-level process isolation and nice values are the sole concurrency control mechanism
+
+---
+
+## ATLAS Mobile Scanner (iOS)
+
+*An iOS companion app for capturing 3D scenes using iPhone LiDAR, iPhone camera, and optionally multiple rigidly-mounted Insta360 cameras. Outputs COLMAP-compatible datasets in the same format as the desktop ATLAS scanner for ingestion into downstream 3DGS pipelines.*
+
+> *This app lives in the `mobile/` subdirectory on the `main` branch.*
+
+![ATLAS Mobile App](assets/media/atlas_mobile_depth.png "ATLAS Mobile App")
+
+### Motivation
+
+- The desktop Atlas scanner requires a full compute unit, Livox Mid-360, and tethered Insta360 — ideal for high-quality terrestrial scanning but not portable for quick captures
+- iPhone 14 Pro and later models include a LiDAR sensor (256×192, ~5m range) and high-quality pinhole camera (12MP) — sufficient for lightweight scene capture when combined with AI-enhanced depth completion
+- By rigidly mounting an Insta360 to the iPhone and reusing Atlas's calibration + COLMAP export pipeline, we get a portable capture rig that produces datasets compatible with the existing splat-toolbox pipeline
+- AI depth enhancement (PromptDA + StableNormal) bridges the gap between iPhone LiDAR's sparse output and the Livox's dense point clouds
+
+### Hardware
+
+- iPhone 14 Pro (or later Pro model with LiDAR)
+    - dToF LiDAR: 256×192, ~5m range
+    - Wide camera: 12MP pinhole, intrinsics from `ARCamera.intrinsics`
+    - IMU: accelerometer + gyroscope
+- Insta360 camera(s), rigidly mounted via bracket/cage
+    - Primary: [Insta360 X5](https://www.insta360.com/product/insta360-x5) — 8K/72MP ERP
+    - Also supports: X6, X4, X3, ONE RS (configured in `multi_camera.yaml`)
+    - Connected via WiFi (Direct WiFi / AP mode)
+- Physical mount/cage rigidly attaching Insta360 to iPhone
+    - Must not occlude iPhone LiDAR sensor, iPhone wide camera, or Insta360 lenses
+    - Fixed 6-DOF extrinsic calibrated using the same procedure as desktop Atlas
+
+### Architecture
+
+```
+┌──────────────────────────────────────────────────────────┐
+│                   Atlas Mobile (Swift/iOS)                 │
+├─────────────────────────┬────────────────────────────────┤
+│     ARKitCapture        │   Insta360CaptureManager       │
+│  - ARSession            │   - Multi-device WiFi mgmt     │
+│  - sceneDepth (LiDAR)  │   - Per-camera state machine   │
+│  - smoothedSceneDepth   │   - CameraInstance[] (N cams)  │
+│  - confidenceMap        │   - Per-camera clock offset    │
+│  - 6DoF pose tracking   │   - Parallel capture trigger   │
+├─────────────────────────┴────────────────────────────────┤
+│                CaptureSessionManager                      │
+│  - Temporal anchor pattern (Insta360 shutter = ref)      │
+│  - ARKit pose at shutter moment                          │
+│  - MaskManager (per-camera occlusion masks)              │
+├──────────────────────────────────────────────────────────┤
+│     DataRecorder              │     COLMAPExporter        │
+│  - raw/ (depth, RGB, pose)   │  - cameras.bin/images.bin │
+│  - Per-camera ERP download   │  - ERP → face tiles       │
+│  - trajectory.json           │  - Rig model (rigs.bin)   │
+│  - masks/                    │  - Depth maps (uint16 mm) │
+└──────────────────────────────┴───────────────────────────┘
+```
+
+### Output Format
+
+The app produces a COLMAP-compatible dataset matching the desktop Atlas scanner output:
+
+| Output | Format | Description |
+|--------|--------|-------------|
+| iPhone RGB frames | JPEG | `colmap/images/face_iphone/scan_NNN.jpg` |
+| Insta360 face tiles | JPEG | `colmap/images/face_XX/scan_NNN.jpg` (8 faces per camera) |
+| Masks | PNG (alpha) | `colmap/masks/face_XX/mask.png` — mount, nadir, cross-camera occlusion |
+| COLMAP model | Binary | `colmap/sparse/0/{cameras,images,points3D,rigs,frames}.bin` |
+| Depth maps | uint16 PNG (mm) | `colmap/depth_images/face_iphone/scan_NNN.png` |
+| Raw LiDAR depth | Float32 binary | `raw/iphone/scan_NNN/depth.bin` (256×192) |
+| Raw confidence | uint8 binary | `raw/iphone/scan_NNN/confidence.bin` |
+| Poses | JSON | `raw/iphone/scan_NNN/pose.json` (4×4 transform + intrinsics) |
+| Trajectory | JSON | `raw/trajectory.json` (all ARKit poses) |
+| Enhanced depth | uint16 PNG (mm) | `enhanced/depth_dense/scan_NNN.png` (PromptDA, offline) |
+| Normal maps | PNG (RGB-encoded) | `enhanced/normals/scan_NNN.png` (StableNormal, offline) |
+
+Camera models: `PINHOLE` (fx, fy, cx, cy) for iPhone, `SIMPLE_PINHOLE` (f, cx, cy) for Insta360 face tiles — same as desktop Atlas.
+
+### Calibration
+
+Extrinsic calibration runs **on-device** in the iOS app — no host computer required.
+
+1. Start a session, point the rig at a textured scene
+2. Navigate to **Calibration** tab
+3. Enter physical mount measurements (forward/left/up in inches)
+4. Tap **Capture Frame** 3–5 times from slightly different positions
+5. Tap **Run Optimisation** — Nelder-Mead 6-DOF refinement runs on-device
+6. Review the verification overlay (edge alignment + depth dots)
+7. Tap **Save to Device** — writes refined extrinsic to `Documents/atlas_sessions/multi_camera.yaml`
+
+The saved `multi_camera.yaml` is automatically loaded by the app on next launch (takes priority over the bundled default). The same file is included in every exported session so the offline pipeline uses the correct extrinsic.
+
+Calibration stored in `Documents/atlas_sessions/multi_camera.yaml` (same format as desktop `fusion_calibration.yaml`).
+
+### Offline Enhancement Pipeline
+
+Three export modes are available after each session:
+
+| Mode | Where it runs | What it produces |
+|---|---|---|
+| **COLMAP Only** (default) | On-device, instant | `colmap/sparse/0/` binary model — ready for splat-toolbox |
+| **Full On-Device** | On-device via CoreML (ANE) | COLMAP + dense depth (PromptDA) + normals (StableNormal YOSO) |
+| **Host Processing** | GPU workstation via `enhance_server.py` | COLMAP + full PromptDA ViT-L + StableNormal diffusion refinement |
+
+The export sheet appears automatically after ending a session, and is also accessible from the Sessions list via long-press on any session.
+
+```
+Capture (iPhone)
+  └─ End Session
+       ├─ COLMAP Only      → colmap/ ready immediately
+       ├─ Full On-Device   → CoreML PromptDA + StableNormal YOSO on ANE
+       └─ Host Processing  → ZIP upload → enhance_server.py → download results
+```
+
+#### Host processing setup
+
+```bash
+# On workstation (same WiFi network as iPhone)
+cd mobile/offline_pipeline
+bash setup.sh          # first time only
+python3 enhance_server.py
+# Prints: Local IP: http://192.168.1.X:8765
+# Enter this URL in the app under Host Processing mode
+```
+
+#### X5 recorded separately (no rig)
+
+When the Insta360 X5 was recorded on its own (the app never connected to it, so the iPhone and
+the X5 share no clock), `offline_pipeline/separate_x5` builds a splat training zip from the
+session export plus the X5 `.insv` video or stills. It registers the X5 from the images; setup,
+the command and the review steps are in `offline_pipeline/separate_x5/README.md`.
+
+#### On-device CoreML models
+
+Run once on a Mac to convert PromptDA and StableNormal to CoreML:
+
+```bash
+cd mobile/offline_pipeline
+pip install coremltools>=7.0   # first time only
+python3 convert_models.py --output-dir ../AtlasMobile/AtlasMobile/Resources/
+# Outputs: AtlasMobile/AtlasMobile/Resources/PromptDA.mlpackage   (~400 MB)
+#          AtlasMobile/AtlasMobile/Resources/StableNormal.mlpackage (~900 MB)
+```
+
+**Headless / XcodeGen builds:** The `.mlpackage` directories are placed inside the
+`AtlasMobile/` source tree, so XcodeGen includes them automatically via the
+`sources: [{path: AtlasMobile}]` rule in `project.yml`. Just regenerate and build:
+
+```bash
+cd mobile/AtlasMobile
+/path/to/xcodegen generate --spec project.yml
+xcodebuild archive ...   # models are bundled in the app
+```
+
+**Xcode GUI:** Alternatively, drag both `.mlpackage` folders into the Xcode project
+navigator and check "Add to targets: AtlasMobile."
+
+`PostProcessingManager.swift` loads them at runtime via
+`Bundle.main.url(forResource:withExtension:"mlpackage")`. The "Full On-Device" export
+mode shows model availability — both should appear as "Ready" once bundled.
+
+> **Note:** This adds ~1.3 GB to the app binary. Use "Host Processing" mode with
+> `enhance_server.py` if binary size is a concern.
+
+### Masks
+
+Per-camera masks exclude occluded regions from feature matching, depth projection, and 3DGS training:
+
+| Occlusion source | Affected sensor | Mask location |
+|------------------|----------------|---------------|
+| Mount/cage hardware | iPhone wide camera | `masks/iphone_wide.png` |
+| iPhone + mount | Insta360 cameras | `masks/insta360_primary.png` |
+| Tripod/monopod | Insta360 cameras | Included in ERP mask (nadir region) |
+| Secondary camera | Each Insta360 | Included in respective ERP mask |
+
+Source masks are in sensor-native resolution (ERP for Insta360, pinhole for iPhone). During COLMAP export, ERP masks are sliced into per-face-tile masks using the same projection as the image tiles.
+
+### Local Development Setup
+
+See [`mobile/docs/setup-and-testing.md`](mobile/docs/setup-and-testing.md) for full iOS app setup, SDK embedding, device provisioning, and per-phase validation.
+
+### Specification
+
+See [`mobile/docs/spec.md`](mobile/docs/spec.md) for the full technical specification.
