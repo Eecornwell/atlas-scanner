@@ -263,6 +263,12 @@ Please review [Running the Software documentation](docs/software-run.md)
 
 ![ATLAS Mobile App](assets/media/atlas_mobile_depth.png "ATLAS Mobile App")
 
+![ATLAS Mobile Capture](assets/media/atlas-mobile-capture.PNG "ATLAS Mobile Capture")
+
+![ATLAS Mobile Heatmap](assets/media/atlas-mobile-heatmap.PNG "ATLAS Mobile Heatmap")
+
+![ATLAS Mobile Point Cloud](assets/media/atlas-mobile-pointcloud.PNG "ATLAS Mobile Point Cloud")
+
 ### Motivation
 
 - The desktop Atlas scanner requires a full compute unit, Livox Mid-360, and tethered Insta360 — ideal for high-quality terrestrial scanning but not portable for quick captures
