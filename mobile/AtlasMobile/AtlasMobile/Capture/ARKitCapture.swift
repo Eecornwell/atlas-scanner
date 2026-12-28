@@ -407,13 +407,11 @@ extension ARKitCapture: ARSessionDelegate {
             pixels[i * 4 + 3] = 160
         }
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &pixels, width: w, height: h,
-            bitsPerComponent: 8, bytesPerRow: w * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ), let cgImage = ctx.makeImage() else { return nil }
+        // A data provider, not CGContext(data: &pixels) + makeImage():
+        // see PixelImage.
+        guard let cgImage = PixelImage.cgImage(
+            pixels, width: w, height: h, alpha: .premultipliedLast)
+        else { return nil }
 
         let imageOrientation: UIImage.Orientation
         switch orientation {

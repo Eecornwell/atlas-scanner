@@ -29,9 +29,12 @@ struct SessionPreview: @unchecked Sendable {
     /// Scans with a 360 photo.
     let shots: Int
     /// Floor plan area under the coverage, m² (10 cm columns), and the
-    /// part of it the map draws green (mostly cells with a sharp photo).
+    /// part of it the map draws green (mostly cells in the export).
     let area: Float
     let sharpArea: Float
+    /// The room's ceiling LiDAR (CeilingCoverage), nil without a ceiling
+    /// layer.
+    let ceiling: CeilingCoverage.Summary?
 }
 
 /// Builds a SessionPreview:
@@ -44,8 +47,9 @@ struct SessionPreview: @unchecked Sendable {
 /// Depth pixels are taken as for points3D (COLMAPExporter.unprojectDepth):
 /// every 2nd, high confidence, 0.1-5 m, no depth edge, through the
 /// pixel's centre. They are merged in 2 cm cubes, larger when a session
-/// has more than maxPoints of them. The footprint is CoverageMap and
-/// MiniMapCoverage, the capture screen's map, fed the same files.
+/// has more than maxPoints of them. The footprint is CoverageMap,
+/// MiniMapCoverage and CeilingCoverage, the capture screen's map, fed the
+/// same files.
 ///
 /// 2026-12-05_18-07-43 (337 scans, 961 LiDAR frames) gave 1.24 million
 /// 2 cm cubes, so 692,000 points in 2.5 cm cubes, and a 9 MB file. The
@@ -65,7 +69,8 @@ enum SessionPreviewBuilder {
     static let minDepth: Float = 0.1
     static let maxDepth: Float = 5.0
     static let fileName = ".preview.bin"
-    static let version = 1
+    /// 2: the cells have their height (for CeilingCoverage).
+    static let version = 2
 
     /// The session's preview: the saved one if the session hasn't
     /// changed since, else built and saved. `progress` gets the fraction
@@ -115,9 +120,9 @@ enum SessionPreviewBuilder {
         var positions: Data
         /// count × 3 RGB.
         var colours: [UInt8]
-        /// CoverageMap cells seen from above: x, z pairs, and 1 where a
-        /// sharp photo saw the cell.
-        var cellXZ: [Float]
+        /// CoverageMap cells: x, y, z, and 1 for a sharp cell (in the
+        /// export).
+        var cellXYZ: [Float]
         var cellSharp: [UInt8]
     }
 
@@ -245,7 +250,7 @@ enum SessionPreviewBuilder {
             header: header,
             positions: flat.withUnsafeBufferPointer { Data(buffer: $0) },
             colours: colours,
-            cellXZ: cells.xz, cellSharp: cells.sharp)
+            cellXYZ: cells.xyz, cellSharp: cells.sharp)
     }
 
     /// Merges into 1 cm larger cubes when the grid holds too many.
@@ -499,26 +504,22 @@ enum SessionPreviewBuilder {
         return out
     }
 
-    /// The map's cells seen from above: x, z and whether a sharp photo
-    /// saw them (CoverageMap colours them; MiniMapCoverage tells them
-    /// apart by red).
+    /// The map's cells: x, y, z and whether they are sharp (in the
+    /// export; CoverageMap colours them, MiniMapCoverage tells them apart
+    /// by red).
     private static func topView(
         _ s: CoverageMap.Snapshot
-    ) -> (xz: [Float], sharp: [UInt8]) {
+    ) -> (xyz: [Float], sharp: [UInt8]) {
         let n = s.count
         guard n > 0, s.positions.count >= 12 * n, s.colors.count >= 12 * n
         else { return ([], []) }
         let p = floats(s.positions)
         let c = floats(s.colors)
-        var xz = [Float]()
-        xz.reserveCapacity(2 * n)
         var sharp = [UInt8](repeating: 0, count: n)
-        for i in 0..<n {
-            xz.append(p[3 * i])
-            xz.append(p[3 * i + 2])
-            if c[3 * i] < 0.6 { sharp[i] = 1 }
+        for i in 0..<n where c[3 * i] < 0.6 {
+            sharp[i] = 1
         }
-        return (xz, sharp)
+        return (Array(p.prefix(3 * n)), sharp)
     }
 
     /// From the 2nd to the 98th percentile on each axis.
@@ -572,8 +573,8 @@ enum SessionPreviewBuilder {
     // MARK: - .preview.bin
 
     // "ATPV", header length (UInt32 LE), header JSON, then positions
-    // (count × 3 Float32), colours (count × 3 UInt8), cell x, z
-    // (cells × 2 Float32) and cell flags (cells × UInt8).
+    // (count × 3 Float32), colours (count × 3 UInt8), cell x, y, z
+    // (cells × 3 Float32) and cell flags (cells × UInt8).
     private static let magic: [UInt8] = Array("ATPV".utf8)
 
     private static func write(_ c: Contents, to url: URL) {
@@ -587,7 +588,7 @@ enum SessionPreviewBuilder {
         data.append(header)
         data.append(c.positions)
         data.append(contentsOf: c.colours)
-        c.cellXZ.withUnsafeBufferPointer { data.append(Data(buffer: $0)) }
+        c.cellXYZ.withUnsafeBufferPointer { data.append(Data(buffer: $0)) }
         data.append(contentsOf: c.cellSharp)
         do {
             try data.write(to: url, options: .atomic)
@@ -619,17 +620,17 @@ enum SessionPreviewBuilder {
         else { return nil }
         let n = header.count, cells = header.cells
         var offset = 8 + length
-        guard data.count == offset + 15 * n + 9 * cells else { return nil }
+        guard data.count == offset + 15 * n + 13 * cells else { return nil }
         let positions = data.subdata(in: offset..<(offset + 12 * n))
         offset += 12 * n
         let colours = [UInt8](data.subdata(in: offset..<(offset + 3 * n)))
         offset += 3 * n
-        let xz = floats(data.subdata(in: offset..<(offset + 8 * cells)))
-        offset += 8 * cells
+        let xyz = floats(data.subdata(in: offset..<(offset + 12 * cells)))
+        offset += 12 * cells
         let sharp = [UInt8](data.subdata(in: offset..<(offset + cells)))
         return Contents(
             header: header, positions: positions, colours: colours,
-            cellXZ: xz, cellSharp: sharp)
+            cellXYZ: xyz, cellSharp: sharp)
     }
 
     // MARK: - Preview
@@ -658,16 +659,18 @@ enum SessionPreviewBuilder {
                 h.scanPositions[2 * i], h.scanPositions[2 * i + 1])
             scans.append(MiniMapScan(position: position, shot: shot(code)))
         }
-        let map = MiniMapModel(
-            path: path, scans: scans,
-            coverage: coverageLayer(xz: c.cellXZ, sharp: c.cellSharp))
-        let area = floorArea(xz: c.cellXZ, sharp: c.cellSharp)
+        let layer = coverageLayer(
+            xyz: c.cellXYZ, sharp: c.cellSharp,
+            scans: scans.map(\.position))
+        let map = MiniMapModel(path: path, scans: scans, coverage: layer)
+        let area = floorArea(xyz: c.cellXYZ, sharp: c.cellSharp)
         return SessionPreview(
             cloud: cloud, map: map,
             scans: h.scans, blurryScans: h.blurryScans,
             lidarFrames: h.lidarFrames,
             shots: h.shots.filter { $0 == 1 || $0 == 2 }.count,
-            area: area.all, sharpArea: area.sharp)
+            area: area.all, sharpArea: area.sharp,
+            ceiling: layer?.ceiling)
     }
 
     private static func shot(_ code: Int) -> MiniMapScan.Shot? {
@@ -679,20 +682,16 @@ enum SessionPreviewBuilder {
         }
     }
 
-    /// The map's image of the cells (MiniMapCoverage.render).
+    /// The map's image of the cells, with its ceiling layer for the room
+    /// of the scans (MiniMapCoverage.render).
     private static func coverageLayer(
-        xz: [Float], sharp: [UInt8]
+        xyz: [Float], sharp: [UInt8], scans: [SIMD2<Float>]
     ) -> MiniMapCoverage.Layer? {
         let n = sharp.count
-        guard n > 0, xz.count == 2 * n else { return nil }
-        var positions = [Float]()
-        positions.reserveCapacity(3 * n)
+        guard n > 0, xyz.count == 3 * n else { return nil }
         var colors = [Float]()
         colors.reserveCapacity(3 * n)
         for i in 0..<n {
-            positions.append(xz[2 * i])
-            positions.append(0)
-            positions.append(xz[2 * i + 1])
             let c = sharp[i] != 0
                 ? CoverageMap.sharpColor : CoverageMap.lidarOnlyColor
             colors.append(c.x)
@@ -701,24 +700,24 @@ enum SessionPreviewBuilder {
         }
         let snapshot = CoverageMap.Snapshot(
             version: 0, count: n,
-            positions: positions.withUnsafeBufferPointer { Data(buffer: $0) },
+            positions: xyz.withUnsafeBufferPointer { Data(buffer: $0) },
             colors: colors.withUnsafeBufferPointer { Data(buffer: $0) },
             indices: Data())
-        return MiniMapCoverage.render(snapshot)
+        return MiniMapCoverage.render(snapshot, scans: scans)
     }
 
     /// Area of the 10 cm columns with cells, and of those the map draws
-    /// green (at least half their cells seen by a sharp photo), m².
+    /// green (at least half their cells sharp, in the export), m².
     private static func floorArea(
-        xz: [Float], sharp: [UInt8]
+        xyz: [Float], sharp: [UInt8]
     ) -> (all: Float, sharp: Float) {
         let n = sharp.count
-        guard n > 0, xz.count == 2 * n else { return (0, 0) }
+        guard n > 0, xyz.count == 3 * n else { return (0, 0) }
         let size = MiniMapCoverage.column
         var cells: [Int64: Int32] = [:]
         var sharpCells: [Int64: Int32] = [:]
         for i in 0..<n {
-            let x = xz[2 * i] / size, z = xz[2 * i + 1] / size
+            let x = xyz[3 * i] / size, z = xyz[3 * i + 2] / size
             guard abs(x) < 1e9, abs(z) < 1e9 else { continue }
             let key = (Int64(x.rounded(.down)) << 32)
                 ^ (Int64(z.rounded(.down)) & 0xFFFF_FFFF)

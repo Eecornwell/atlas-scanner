@@ -3,16 +3,20 @@ import CoreVideo
 import simd
 
 /// LiDAR coverage of what the export gets, for the coverage view of the
-/// capture screen (ARCameraView draws it as dots).
+/// capture screen (ARCameraView draws it as dots), the mini-map
+/// (MiniMapCoverage, CeilingCoverage) and the session viewer.
 ///
 /// Depth maps are turned into world points with the maths of
 /// COLMAPExporter.unprojectDepth and binned into 5 cm cells. They come
-/// from the saved scans whose rgb.jpg passes the export's sharpness
-/// check (COLMAPExporter.blurThreshold) and from the LiDAR frames that
-/// LiDARFrameRecorder saves between photos. A cell is "sharp" once such
-/// a scan has seen it, and "LiDAR only" while only LiDAR frames have.
-/// Blurry scans add no cells: the export drops them with their depth.
-/// Parts of the room without cells have no LiDAR in the export.
+/// from the saved scans and from the LiDAR frames that
+/// LiDARFrameRecorder saves between photos. A cell is "sharp" (in the
+/// export) once a scan's depth pixel that the export puts in points3D
+/// has hit it: high confidence and no depth edge (exportConfidence,
+/// maxDepthSpan). It is "LiDAR only" while only LiDAR frames (the export
+/// doesn't use them) or the scans' other depth pixels have. Blurry scans
+/// count like the others: the export leaves out their photo and depth
+/// map but keeps their LiDAR points (ScanExportData.iphoneDropReason).
+/// Parts of the room without sharp cells have no LiDAR in the export.
 ///
 /// Depth maps are processed one at a time on a private serial queue.
 /// The snapshot and stats are guarded by a lock, so SceneKit's render
@@ -29,6 +33,13 @@ final class CoverageMap: @unchecked Sendable {
     /// ARConfidenceLevel.medium. Low-confidence depth lies mostly on
     /// object edges and would scatter cells in mid-air.
     static let minConfidence: UInt8 = 1
+    /// What the export keeps (COLMAPExporter.unprojectDepth), so what makes
+    /// a sharp cell: ARConfidenceLevel.high, and a 3x3 neighbourhood
+    /// spanning at most this share of the depth (wider spans are flying
+    /// pixels between a near and a far surface). Grazing views, such as
+    /// a ceiling at the top of a level photo, mostly fail these.
+    static let exportConfidence: UInt8 = 2
+    static let maxDepthSpan: Float = 0.05
     /// About 1000 m² of surface, about 30 MB.
     static let maxCells = 500_000
     /// Dot colours, close to SwiftUI's .green and .yellow (the legend).
@@ -150,7 +161,7 @@ final class CoverageMap: @unchecked Sendable {
                 values: depth, row: camera.depthWidth,
                 confidence: confidence, confidenceRow: camera.depthWidth)
             let changed = insertAll(
-                Self.worldPoints(samples, camera: camera), sharp: false)
+                Self.worldPoints(samples, camera: camera), fromScan: false)
             stats.lidarFrames += 1
             publish(changed: changed, generation: gen)
         }
@@ -213,12 +224,18 @@ final class CoverageMap: @unchecked Sendable {
         lock.unlock()
         return "coverage: \(s.scans) scans (\(s.blurryScans) blurry),"
             + " \(s.lidarFrames) LiDAR frames;"
-            + " \(s.sharpCells) cells with a sharp photo,"
+            + " \(s.sharpCells) cells in the export,"
             + " \(s.lidarOnlyCells) LiDAR only"
             + (s.full ? ", map full" : "")
     }
 
     // MARK: - Private
+
+    /// A world point of a depth map, and whether the export keeps it.
+    private struct DepthPoint {
+        let position: SIMD3<Float>
+        let exported: Bool
+    }
 
     /// A depth map with rows `row` values apart, and its confidence.
     private struct DepthSamples {
@@ -252,16 +269,16 @@ final class CoverageMap: @unchecked Sendable {
             $0 >= COLMAPExporter.blurThreshold
         } ?? true
         stats.scans += 1
-        var changed = false
         if !sharp {
-            // The export drops a blurry scan with its depth, so the
-            // LiDAR of that view only counts through the LiDAR frames.
+            // The export leaves out the photo, not the LiDAR points.
             stats.blurryScans += 1
-        } else if let samples = Self.loadDepth(
+        }
+        var changed = false
+        if let samples = Self.loadDepth(
             directory: directory, camera: camera)
         {
             changed = insertAll(
-                Self.worldPoints(samples, camera: camera), sharp: true)
+                Self.worldPoints(samples, camera: camera), fromScan: true)
         }
         publish(changed: changed, generation: gen)
     }
@@ -318,11 +335,14 @@ final class CoverageMap: @unchecked Sendable {
         )
     }
 
-    /// Returns true if the map changed.
-    private func insertAll(_ points: [SIMD3<Float>], sharp: Bool) -> Bool {
+    /// Returns true if the map changed. A scan's points that the export
+    /// keeps make sharp cells.
+    private func insertAll(
+        _ points: [DepthPoint], fromScan: Bool
+    ) -> Bool {
         var changed = false
         for p in points {
-            if insert(p, sharp: sharp) {
+            if insert(p.position, sharp: fromScan && p.exported) {
                 changed = true
             }
         }
@@ -402,10 +422,12 @@ final class CoverageMap: @unchecked Sendable {
     }
 
     /// World points of a depth map, computed as in
-    /// COLMAPExporter.unprojectDepth (before its COLMAP axis change).
+    /// COLMAPExporter.unprojectDepth (before its COLMAP axis change), each
+    /// with the export's checks: exportConfidence and maxDepthSpan. A map
+    /// without confidence gives no exported points, as in the export.
     private static func worldPoints(
         _ d: DepthSamples, camera: DepthCamera
-    ) -> [SIMD3<Float>] {
+    ) -> [DepthPoint] {
         let w = camera.depthWidth
         let h = camera.depthHeight
         guard w > 0, h > 0, camera.imageWidth > 0, camera.imageHeight > 0,
@@ -425,22 +447,37 @@ final class CoverageMap: @unchecked Sendable {
         guard fx > 0, fy > 0 else { return [] }
 
         let T = camera.cameraToWorld
-        var points: [SIMD3<Float>] = []
+        var points: [DepthPoint] = []
         points.reserveCapacity((w / depthStep + 1) * (h / depthStep + 1))
         for row in stride(from: 0, to: h, by: depthStep) {
             for col in stride(from: 0, to: w, by: depthStep) {
                 let z = d.values[row * d.row + col]
                 guard z > minDepth, z < maxDepth else { continue }
-                if useConfidence,
-                   d.confidence[row * d.confidenceRow + col] < minConfidence
-                {
-                    continue
+                var exported = false
+                if useConfidence {
+                    let confidence = d.confidence[row * d.confidenceRow + col]
+                    if confidence < minConfidence {
+                        continue
+                    }
+                    exported = confidence == exportConfidence
+                }
+                if exported {
+                    var lo = z, hi = z
+                    for r in max(0, row - 1)...min(h - 1, row + 1) {
+                        for c in max(0, col - 1)...min(w - 1, col + 1) {
+                            let dz = d.values[r * d.row + c]
+                            lo = min(lo, dz)
+                            hi = max(hi, dz)
+                        }
+                    }
+                    exported = hi - lo <= maxDepthSpan * z
                 }
                 let p = T * SIMD4<Float>(
                     (Float(col) - cx) / fx * z,
                     -(Float(row) - cy) / fy * z,
                     -z, 1)
-                points.append(SIMD3(p.x, p.y, p.z))
+                points.append(DepthPoint(
+                    position: SIMD3(p.x, p.y, p.z), exported: exported))
             }
         }
         return points

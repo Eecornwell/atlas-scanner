@@ -16,6 +16,18 @@ struct SessionExportView: View {
     @State private var isRunning = false
     @State private var isComplete = false
     @State private var isZipping = false
+    /// Why the last Share Session zip failed, shown under the button.
+    @State private var zipError: String?
+    @StateObject private var zipProgress = ZipProgress()
+    /// The session's last finished COLMAP export (ExportTrace.finished):
+    /// Share Session zips it as it is, without exporting again.
+    @State private var lastExport: ExportTrace.Finished?
+    /// points3D from LiDAR or SfM, and the iPhone images' LiDAR depth maps
+    /// (COLMAPExporter reads both when it starts).
+    @AppStorage(COLMAPExporter.pointSourceKey)
+    private var pointSource = ExportPointSource.lidar.rawValue
+    @AppStorage(COLMAPExporter.depthMapsKey)
+    private var exportDepthMaps = true
     @State private var shareItem: ShareableURL?
     /// The session's name (SessionDirectory.name), saved as it's typed.
     @State private var sessionName = ""
@@ -31,6 +43,9 @@ struct SessionExportView: View {
     /// Last lines of this session's export trace when the app ended
     /// during its last export; nil otherwise.
     @State private var lastTrace: [String]?
+    /// The room's ceiling LiDAR when the session ended (CeilingCoverage),
+    /// nil without a ceiling layer or for sessions from older builds.
+    @State private var ceiling: CeilingCoverage.Summary?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -54,10 +69,62 @@ struct SessionExportView: View {
                             SessionViewerView(
                                 sessionDirectory: sessionDirectory)
                         } label: {
-                            Label("Point Cloud and Footprint",
+                            Label("Summary, Point Cloud and Footprint",
                                   systemImage: "cube.transparent")
                         }
                         .disabled(isRunning)
+                        // Keep or leave out the photos the blur check
+                        // flags; used by the next export.
+                        NavigationLink {
+                            PhotoReviewView(
+                                sessionDirectory: sessionDirectory)
+                        } label: {
+                            Label("Review Blurry Photos",
+                                  systemImage: "eye")
+                        }
+                        .disabled(isRunning)
+                    }
+
+                    // Ceiling LiDAR, from the end of the session
+                    if let ceiling {
+                        Section("Ceiling") {
+                            HStack {
+                                Circle()
+                                    .fill(ceiling.warns
+                                          ? Color.orange : Color.green)
+                                    .frame(width: 10, height: 10)
+                                Text(ceiling.warns
+                                     ? "Part of the ceiling has no LiDAR"
+                                     : "Ceiling captured")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            Text(ceiling.sentence
+                                 + (ceiling.warns ? Self.ceilingNote : ""))
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    // Share as it is: no export needed first
+                    Section("Share") {
+                        Text(shareNote)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Button(zipButtonTitle) {
+                            Task { await zipAndShare() }
+                        }
+                        .disabled(isZipping || isRunning)
+                        if let zipError {
+                            Label(zipError, systemImage: "exclamationmark.triangle")
+                                .foregroundColor(.red)
+                                .font(.caption)
+                        }
+                        if lastExport != nil, selectedMode == .colmapOnly {
+                            Button("Rebuild COLMAP Model") {
+                                Task { await runExport() }
+                            }
+                            .disabled(isRunning || isZipping)
+                        }
                     }
 
                     // Mode picker
@@ -134,7 +201,24 @@ struct SessionExportView: View {
                     }
                 }
 
+                // One builder child for both sections (the Form is at the
+                // 10-view limit of older SDKs).
                 if selectedMode == .colmapOnly {
+                    Section("Point Cloud") {
+                        Picker("points3D", selection: $pointSource) {
+                            Text("LiDAR").tag(ExportPointSource.lidar.rawValue)
+                            Text("SfM").tag(ExportPointSource.sfm.rawValue)
+                        }
+                        .pickerStyle(.segmented)
+                        Text(pointSource == ExportPointSource.sfm.rawValue
+                             ? Self.sfmNote : Self.lidarNote)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Toggle("LiDAR depth maps", isOn: $exportDepthMaps)
+                        Text(Self.depthMapsNote)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
                     Section("Rig Calibration on Phone") {
                         Toggle("Calibrate rig before export",
                                isOn: $onDeviceRigCalibration)
@@ -172,21 +256,11 @@ struct SessionExportView: View {
                     }
                 }
 
-                // ARKit tracking check (also saved as arkit_check.json)
+                // ARKit tracking check (also saved as arkit_check.json):
+                // what the poses need in processing
                 if let check = arkitCheck {
                     Section("ARKit Tracking") {
-                        HStack {
-                            Circle()
-                                .fill(check.hasIssues
-                                      ? Color.orange : Color.green)
-                                .frame(width: 10, height: 10)
-                            Text(check.hasIssues
-                                 ? "Check poses" : "OK")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        Text(check.summary)
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
+                        trackingRows(check)
                     }
                 }
 
@@ -224,16 +298,19 @@ struct SessionExportView: View {
                         .disabled(isRunning)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(isRunning ? "Running…" : "Export") {
+                    Button(exportButtonTitle) {
                         Task { await runExport() }
                     }
-                    .disabled(isRunning || isComplete)
+                    .disabled(isRunning || isZipping)
                 }
             }
             .task { await postProcessor.loadModels() }
             .onAppear {
                 lastTrace = ExportTrace.unfinished(
                     sessionDirectory: sessionDirectory)
+                lastExport = ExportTrace.finished(
+                    sessionDirectory: sessionDirectory)
+                ceiling = CeilingCoverage.saved(in: sessionDirectory)
                 sessionName = SessionDirectory.name(of: sessionDirectory)
                     ?? ""
                 // Zips of earlier shares (this screen opens after every
@@ -253,6 +330,12 @@ struct SessionExportView: View {
             }
         }
     }
+
+    // MARK: - Ceiling
+
+    private static let ceilingNote =
+        " The export has no LiDAR points there. The Footprint view (link"
+        + " above) shows where (red)."
 
     // MARK: - 360 tile size
 
@@ -316,30 +399,109 @@ struct SessionExportView: View {
         }
     }
 
+    // MARK: - ARKit tracking
+
+    /// The check's advice (ARKitTrackingCheck.poseAdvice) and, after a
+    /// large correction or limited tracking, its findings.
+    @ViewBuilder
+    private func trackingRows(
+        _ check: ARKitTrackingCheck.Result
+    ) -> some View {
+        let advice = check.poseAdvice
+        HStack {
+            Circle()
+                .fill(Self.color(of: advice.need))
+                .frame(width: 10, height: 10)
+            Text(advice.title)
+                .font(.subheadline.weight(.semibold))
+        }
+        Text(advice.text)
+            .font(.caption)
+            .foregroundColor(.secondary)
+        // Which scans processing keeps, and which were limited.
+        if advice.need == .split || !check.limitedScans.isEmpty {
+            Text(check.summary + ".")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+    }
+
+    static func color(of need: ARKitTrackingCheck.PoseNeed) -> Color {
+        switch need {
+        case .steady: return .green
+        case .refine: return .yellow
+        case .split: return .orange
+        }
+    }
+
     // MARK: - Progress section
 
     @ViewBuilder
     private var progressSection: some View {
         let p = currentProgress
+        let percent = Int((100 * p.fraction).rounded())
         VStack(alignment: .leading, spacing: 8) {
             Text(p.stage)
                 .font(.subheadline)
-            ProgressView(value: p.fraction)
+            HStack {
+                ProgressView(value: p.fraction)
+                Text("\(percent) %")
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(.secondary)
+            }
             if let err = p.error {
                 Label(err, systemImage: "exclamationmark.triangle")
                     .foregroundColor(.red)
                     .font(.caption)
             }
             if p.isComplete {
-                Label("Done", systemImage: "checkmark.circle.fill")
+                Label("Done: Share Session above sends it",
+                      systemImage: "checkmark.circle.fill")
                     .foregroundColor(.green)
-                Button(isZipping ? "Zipping…" : "Share Session") {
-                    Task { await zipAndShare() }
-                }
-                .buttonStyle(.bordered)
-                .disabled(isZipping)
             }
         }
+    }
+
+    private var exportButtonTitle: String {
+        if isRunning { return "Running…" }
+        return lastExport != nil && selectedMode == .colmapOnly
+            ? "Rebuild" : "Export"
+    }
+
+    private var shareNote: String {
+        guard let export = lastExport else {
+            return "Not exported yet: the zip has the session's raw data."
+                + " Export first to include a COLMAP model."
+        }
+        let when = export.date.formatted(
+            date: .abbreviated, time: .shortened)
+        let details = export.details.isEmpty ? "" : " (\(export.details))"
+        return "Has the COLMAP model built \(when)\(details). Share"
+            + " Session zips it as it is; Rebuild runs the export again"
+            + " with the settings below."
+    }
+
+    // MARK: - Point cloud notes
+
+    private static let lidarNote =
+        "points3D from the scans' LiDAR depth, merged in 1.5 cm cubes"
+        + " (often 1-2 million points)."
+
+    private static let sfmNote =
+        "points3D from SIFT features matched between the iPhone images and"
+        + " triangulated with their ARKit poses, as COLMAP's"
+        + " point_triangulator. Tens of thousands of points where the"
+        + " images have texture; adds a minute or two. Falls back to"
+        + " LiDAR if it finds fewer than 500."
+
+    private static let depthMapsNote =
+        "Each iPhone image's LiDAR depth map (colmap/depths), for depth"
+        + " supervision. Off: the export has no LiDAR depth maps."
+
+    private var zipButtonTitle: String {
+        guard isZipping else { return "Share Session" }
+        let percent = Int((100 * zipProgress.fraction).rounded())
+        return "Zipping… \(percent) %"
     }
 
     private var currentProgress: ExportProgress {
@@ -354,32 +516,46 @@ struct SessionExportView: View {
 
     private func zipAndShare() async {
         isZipping = true
+        zipError = nil
+        zipProgress.fraction = 0
+        // A zip of several GB takes minutes: no auto-lock meanwhile.
+        ScreenAwake.set(true, for: .zip)
+        defer { ScreenAwake.set(false, for: .zip) }
         let dir = sessionDirectory
-        let url = await Task.detached(priority: .userInitiated) {
+        let reporter = zipProgress
+        let outcome = await Task.detached(
+            priority: .userInitiated
+        ) { () -> (url: URL?, error: String?) in
             // One zip per session in the temp folder: drop earlier ones,
             // also those under a name the session had before.
             for old in SessionDirectory.zips(of: dir) {
                 try? FileManager.default.removeItem(at: old)
             }
             let zipURL = SessionDirectory.shareZipURL(for: dir)
-            let ok = ZipWriter.write(sourceDir: dir, to: zipURL)
-            print("[Share] zip \(ok ? "OK" : "FAILED")"
-                + " → \(zipURL.lastPathComponent)")
-            if ok, let attrs = try? FileManager.default
+            do {
+                try ZipWriter.make(sourceDir: dir, to: zipURL) { fraction in
+                    Task { @MainActor in
+                        reporter.fraction = fraction
+                    }
+                }
+            } catch {
+                print("[Share] zip FAILED: \(error.localizedDescription)")
+                return (nil, error.localizedDescription)
+            }
+            if let attrs = try? FileManager.default
                 .attributesOfItem(atPath: zipURL.path),
                 let size = attrs[.size] as? Int
             {
-                print("[Share] zip size: "
-                    + "\(size / 1_048_576) MB")
+                print("[Share] zip OK → \(zipURL.lastPathComponent),"
+                    + " \(size / 1_048_576) MB")
             }
-            return ok ? zipURL : nil
+            return (zipURL, nil)
         }.value
-        guard let url else {
-            print("[Share] zip returned nil")
-            isZipping = false
+        isZipping = false
+        guard let url = outcome.url else {
+            zipError = outcome.error ?? "The zip could not be made."
             return
         }
-        isZipping = false
         shareItem = ShareableURL(url: url)
         print("[Share] presenting sheet")
     }
@@ -392,10 +568,14 @@ struct SessionExportView: View {
         let calibrateRig = UserDefaults.standard.bool(
             forKey: "onDeviceRigCalibration"
         )
+        // The bar in thousandths: rig calibration and the ARKit check up
+        // to `base`, the COLMAP export (its ExportProgressMeter) the rest.
+        let steps = 1000
+        let base = calibrateRig ? 100 : 20
         postProcessor.progress = ExportProgress(
             stage: calibrateRig
                 ? "Calibrating rig…" : "Checking ARKit tracking…",
-            current: 0, total: 1
+            current: 0, total: steps
         )
         let modeStr = useMulti
             ? "nativeFisheye" : "pinholeTiles"
@@ -474,11 +654,13 @@ struct SessionExportView: View {
             arkitCheck = check
             COLMAPExporter.setRigCorrection(
                 plan.correction, shift: plan.shift)
+            postProcessor.progress.current = base
 
-            // Phase 2: COLMAP export
+            // Phase 2: COLMAP export (it deletes the previous one first)
+            lastExport = nil
             postProcessor.progress = ExportProgress(
                 stage: "Building COLMAP model…",
-                current: 0, total: 1)
+                current: base, total: steps)
             ExportTrace.note("building COLMAP model")
             let pp = postProcessor
 
@@ -535,6 +717,17 @@ struct SessionExportView: View {
                             pp.progress.stage =
                                 "Building COLMAP model: \(stage)"
                         }
+                    },
+                    onProgress: { fraction in
+                        let done = base + Int(
+                            (Double(steps - base) * fraction).rounded())
+                        Task { @MainActor in
+                            guard !pp.progress.isComplete,
+                                  pp.progress.error == nil,
+                                  done > pp.progress.current
+                            else { return }
+                            pp.progress.current = min(done, steps)
+                        }
                     })
             }.value
 
@@ -542,9 +735,10 @@ struct SessionExportView: View {
             ExportTrace.finish("COLMAP model ready")
             postProcessor.progress = ExportProgress(
                 stage: "COLMAP model ready",
-                current: 1, total: 1,
+                current: steps, total: steps,
                 isComplete: true
             )
+            lastExport = ExportTrace.finished(sessionDirectory: dir)
         } catch {
             COLMAPExporter.resetRigCorrection()
             ExportTrace.finish(
@@ -559,6 +753,9 @@ struct SessionExportView: View {
     private func runExport() async {
         isRunning = true
         lastTrace = nil
+        // An export takes minutes: no auto-lock meanwhile.
+        ScreenAwake.set(true, for: .export)
+        defer { ScreenAwake.set(false, for: .export) }
 
         switch selectedMode {
         case .colmapOnly:
@@ -641,4 +838,10 @@ private struct ShareSheet: UIViewControllerRepresentable {
         UIActivityViewController(activityItems: [url], applicationActivities: nil)
     }
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
+/// How far Share Session's zip has got, 0...1 (ZipWriter.make's progress).
+@MainActor
+final class ZipProgress: ObservableObject {
+    @Published var fraction: Double = 0
 }

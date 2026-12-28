@@ -601,12 +601,12 @@ enum FeatureBasedCalibrator {
             }
         }
 
-        guard let ctx = CGContext(
-            data: &outPixels, width: outW, height: outH,
-            bitsPerComponent: 8, bytesPerRow: outW * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ), let cg = ctx.makeImage() else { return nil }
+        // A data provider, not CGContext(data: &outPixels) + makeImage():
+        // see PixelImage.
+        guard let cg = PixelImage.cgImage(
+            outPixels, width: outW, height: outH,
+            alpha: .premultipliedLast)
+        else { return nil }
 
         return Slice(
             image: UIImage(cgImage: cg),

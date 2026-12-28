@@ -72,13 +72,15 @@ final class HostUploader: NSObject, ObservableObject {
     // MARK: - Upload
 
     private func postZip(zipURL: URL, to endpoint: URL) async -> String? {
-        guard let zipData = try? Data(contentsOf: zipURL) else { return nil }
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/zip", forHTTPHeaderField: "Content-Type")
         request.setValue(zipURL.lastPathComponent, forHTTPHeaderField: "X-Session-Name")
         do {
-            let (data, response) = try await URLSession.shared.upload(for: request, from: zipData)
+            // Sent from the file: a session zip can be several GB, too
+            // much to read into memory.
+            let (data, response) = try await URLSession.shared.upload(
+                for: request, fromFile: zipURL)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
             let json = try? JSONSerialization.jsonObject(with: data) as? [String: String]
             return json?["job_id"]
@@ -127,7 +129,11 @@ final class HostUploader: NSObject, ObservableObject {
 
 /// Writes a ZIP archive from a directory tree.
 /// Uses DEFLATE compression via Apple's Compression framework (built-in, iOS 13+).
-/// Produces a standard ZIP file compatible with all unzip tools.
+/// Produces a standard ZIP file compatible with all unzip tools. Archives
+/// over 4 GB, or with over 65,535 files, get ZIP64 records (build 12u),
+/// which Python's zipfile, unzip 6, 7-Zip, Windows and macOS read. Before,
+/// the archive's byte count was 32 bits: zipping a session over 4 GB
+/// overflowed it and ended the app.
 enum ZipWriter {
 
     private static let chunkSize = 2 * 1024 * 1024 // 2 MB
@@ -137,188 +143,294 @@ enum ZipWriter {
         "insv", "insp", "mp4", "mov", "m4a",
         "zip", "gz", "zst",
     ]
+    /// Values from this up go in ZIP64 fields; the 32-bit field then holds
+    /// this value as a marker. Likewise max16 for the entry count.
+    private static let max32: UInt64 = 0xFFFF_FFFF
+    private static let max16 = 0xFFFF
+    /// Space left free on the phone besides the zip.
+    private static let reserveBytes: Int64 = 200 * 1024 * 1024
 
+    /// Why a zip could not be written.
+    enum Failure: LocalizedError {
+        case noSpace(needed: Int64, free: Int64)
+        case cannotList(String)
+        case cannotCreate(String)
+        case cannotRead(String)
+        case cannotWrite(String)
+
+        var errorDescription: String? {
+            switch self {
+            case let .noSpace(needed, free):
+                return String(
+                    format: "Not enough free space to zip the session: the"
+                        + " zip needs about %.1f GB, the phone has %.1f GB"
+                        + " free. Delete old sessions and try again.",
+                    Double(needed) / 1e9, Double(free) / 1e9)
+            case let .cannotList(name):
+                return "Could not list the files of \(name)."
+            case let .cannotCreate(name):
+                return "Could not create \(name)."
+            case let .cannotRead(path):
+                return "Could not read \(path) while zipping."
+            case let .cannotWrite(reason):
+                return "Writing the zip failed: \(reason)"
+            }
+        }
+    }
+
+    /// Zips `sourceDir` (hidden files left out) into `destURL` as
+    /// <folder name>/<path>, or throws a Failure; a partial zip is deleted.
+    /// `progress` gets the share of bytes done (0...1) on the zipping
+    /// thread, at most about once a percent.
+    static func make(
+        sourceDir: URL, to destURL: URL,
+        progress: ((Double) -> Void)? = nil
+    ) throws {
+        guard let entries = files(in: sourceDir) else {
+            throw Failure.cannotList(sourceDir.lastPathComponent)
+        }
+        // Most bytes are stored as they are (JPEG, PNG, INSP), so the zip
+        // is about as large as the files plus their headers.
+        var needed: Int64 = 0
+        for entry in entries {
+            needed += Int64(entry.size)
+                + Int64(2 * entry.zipPath.utf8.count + 120)
+        }
+        if let free = freeSpace(at: destURL.deletingLastPathComponent()),
+           free < needed + reserveBytes
+        {
+            throw Failure.noSpace(needed: needed, free: free)
+        }
+
+        guard FileManager.default.createFile(
+            atPath: destURL.path, contents: nil),
+            let fh = try? FileHandle(forWritingTo: destURL)
+        else { throw Failure.cannotCreate(destURL.lastPathComponent) }
+        do {
+            try writeArchive(
+                entries, totalBytes: max(1, needed), to: fh,
+                progress: progress)
+            try fh.close()
+        } catch {
+            try? fh.close()
+            try? FileManager.default.removeItem(at: destURL)
+            throw error
+        }
+    }
+
+    /// make(), reporting only whether it worked (Host Processing).
     static func write(sourceDir: URL, to destURL: URL) -> Bool {
-        var entries: [(localPath: URL, zipPath: String)] = []
+        do {
+            try make(sourceDir: sourceDir, to: destURL)
+            return true
+        } catch {
+            print("[Zip] \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private struct Entry {
+        let url: URL
+        let zipPath: String
+        let size: Int
+    }
+
+    /// What the central directory records of a written entry.
+    private struct Record {
+        let method: UInt16
+        let crc: UInt32
+        let compressedSize: UInt64
+        let size: UInt64
+        /// Local header and data.
+        let bytesWritten: UInt64
+    }
+
+    /// The regular files under `dir`, hidden ones left out; nil if the
+    /// folder can't be listed.
+    private static func files(in dir: URL) -> [Entry]? {
         guard let enumerator = FileManager.default.enumerator(
-            at: sourceDir,
+            at: dir,
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
-        ) else { return false }
+        ) else { return nil }
 
-        let srcPath = sourceDir.standardizedFileURL.path
-        let sessionName = sourceDir.lastPathComponent
+        let srcPath = dir.standardizedFileURL.path
+        let sessionName = dir.lastPathComponent
+        var entries: [Entry] = []
         for case let fileURL as URL in enumerator {
-            guard (try? fileURL.resourceValues(
-                forKeys: [.isRegularFileKey]
-            ))?.isRegularFile == true
+            guard let values = try? fileURL.resourceValues(
+                forKeys: [.isRegularFileKey, .fileSizeKey]),
+                values.isRegularFile == true
             else { continue }
             let filePath = fileURL.standardizedFileURL.path
             let relToSession = String(
                 filePath.dropFirst(srcPath.count)
             ).drop(while: { $0 == "/" })
             let zipPath = sessionName + "/" + relToSession
-            entries.append((fileURL, zipPath))
+            entries.append(Entry(
+                url: fileURL, zipPath: zipPath,
+                size: values.fileSize ?? 0))
         }
+        return entries
+    }
 
-        guard FileManager.default.createFile(
-            atPath: destURL.path, contents: nil
-        ) else { return false }
-        guard let fh = try? FileHandle(
-            forWritingTo: destURL
-        ) else { return false }
-        defer { try? fh.close() }
+    /// Room on the volume for files the user needs (iOS can free purgeable
+    /// space for those), or nil if unknown.
+    private static func freeSpace(at dir: URL) -> Int64? {
+        let values = try? dir.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage
+    }
 
+    private static func writeArchive(
+        _ entries: [Entry], totalBytes: Int64, to fh: FileHandle,
+        progress: ((Double) -> Void)?
+    ) throws {
         var centralDirectory = Data()
-        var written: UInt32 = 0
-        var count: UInt16 = 0
+        var written: UInt64 = 0
+        var count = 0
+        var lastReport: Double = -1
 
         for entry in entries {
-            autoreleasepool {
-                let nameData = entry.zipPath.data(
-                    using: .utf8
-                ) ?? Data()
-                let ext = entry.localPath
-                    .pathExtension.lowercased()
-                let skipDeflate = compressedExts
-                    .contains(ext)
-                let fileSize = (
-                    try? entry.localPath.resourceValues(
-                        forKeys: [.fileSizeKey]
-                    )
-                )?.fileSize ?? 0
-
+            try autoreleasepool {
+                let name = Data(entry.zipPath.utf8)
                 let offset = written
-
-                if fileSize >= streamThreshold
-                    || skipDeflate
+                let ext = entry.url.pathExtension.lowercased()
+                let record: Record?
+                if entry.size >= streamThreshold
+                    || compressedExts.contains(ext)
                 {
-                    guard let result = writeStored(
-                        fh: fh, localPath: entry.localPath,
-                        nameData: nameData,
-                        fileSize: fileSize
-                    ) else { return }
-                    written += result.bytesWritten
-                    centralDirectory += centralEntry(
-                        name: nameData, method: 0,
-                        crc: result.crc,
-                        compSize: UInt32(fileSize),
-                        uncompSize: UInt32(fileSize),
-                        offset: offset
-                    )
+                    record = try writeStored(
+                        entry, name: name, at: offset, to: fh)
                 } else {
-                    guard let fileData = try? Data(
-                        contentsOf: entry.localPath
-                    ) else { return }
-                    let compressed = deflate(fileData)
-                    let useDeflate =
-                        compressed.count < fileData.count
-                    let payload = useDeflate
-                        ? compressed : fileData
-                    let method: UInt16 =
-                        useDeflate ? 8 : 0
-                    let crc = crc32(fileData)
-
-                    let header = localHeader(
-                        name: nameData, method: method,
-                        crc: crc,
-                        compSize: UInt32(payload.count),
-                        uncompSize: UInt32(
-                            fileData.count
-                        )
-                    )
-                    fh.write(header)
-                    fh.write(payload)
-                    written += UInt32(header.count)
-                        + UInt32(payload.count)
-                    centralDirectory += centralEntry(
-                        name: nameData, method: method,
-                        crc: crc,
-                        compSize: UInt32(payload.count),
-                        uncompSize: UInt32(
-                            fileData.count
-                        ),
-                        offset: offset
-                    )
+                    record = try writeSmall(entry, name: name, to: fh)
                 }
+                // Nil: the file couldn't be opened, nothing was written.
+                guard let record else {
+                    print("[Zip] left out \(entry.zipPath): can't open it")
+                    return
+                }
+                written += record.bytesWritten
+                centralDirectory += centralEntry(
+                    name: name, record: record, offset: offset)
                 count += 1
+            }
+            if let progress {
+                let done = min(1, Double(written) / Double(totalBytes))
+                if done - lastReport >= 0.01 {
+                    lastReport = done
+                    progress(done)
+                }
             }
         }
 
         let cdOffset = written
-        let cdSize = UInt32(centralDirectory.count)
-        fh.write(centralDirectory)
-        fh.write(endOfCentralDirectory(
-            count: count,
-            cdSize: cdSize, cdOffset: cdOffset
-        ))
-
-        return true
+        let cdSize = UInt64(centralDirectory.count)
+        try write(centralDirectory, to: fh)
+        try write(endRecords(
+            count: count, cdSize: cdSize, cdOffset: cdOffset,
+            zip64At: cdOffset + cdSize), to: fh)
+        progress?(1)
     }
 
-    private struct StoredResult {
-        let crc: UInt32
-        let bytesWritten: UInt32
+    /// A file under streamThreshold that isn't compressed already: read
+    /// whole, deflated if that makes it smaller.
+    private static func writeSmall(
+        _ entry: Entry, name: Data, to fh: FileHandle
+    ) throws -> Record? {
+        guard let fileData = try? Data(contentsOf: entry.url)
+        else { return nil }
+        let compressed = deflate(fileData)
+        let useDeflate = compressed.count < fileData.count
+        let payload = useDeflate ? compressed : fileData
+        let method: UInt16 = useDeflate ? 8 : 0
+        let crc = crc32(fileData)
+        let header = localHeader(
+            name: name, method: method, crc: crc,
+            compressedSize: UInt64(payload.count),
+            size: UInt64(fileData.count))
+        try write(header, to: fh)
+        try write(payload, to: fh)
+        return Record(
+            method: method, crc: crc,
+            compressedSize: UInt64(payload.count),
+            size: UInt64(fileData.count),
+            bytesWritten: UInt64(header.count) + UInt64(payload.count))
     }
 
+    /// A large or compressed file, stored: copied in chunks in one pass,
+    /// its CRC worked out on the way, then its local header (written first
+    /// with the CRC left 0) rewritten in place.
     private static func writeStored(
-        fh: FileHandle,
-        localPath: URL,
-        nameData: Data,
-        fileSize: Int
-    ) -> StoredResult? {
-        guard let rfh = try? FileHandle(
-            forReadingFrom: localPath
-        ) else { return nil }
+        _ entry: Entry, name: Data, at offset: UInt64, to fh: FileHandle
+    ) throws -> Record? {
+        guard let rfh = try? FileHandle(forReadingFrom: entry.url)
+        else { return nil }
         defer { try? rfh.close() }
 
-        // Pass 1: streaming CRC
-        var crc: UInt32 = 0xFFFFFFFF
-        while true {
-            let chunk = autoreleasepool {
-                rfh.readData(ofLength: chunkSize)
-            }
-            if chunk.isEmpty { break }
-            for byte in chunk {
-                crc ^= UInt32(byte)
-                for _ in 0..<8 {
-                    crc = (crc & 1) != 0
-                        ? (crc >> 1) ^ 0xEDB88320
-                        : crc >> 1
-                }
-            }
-        }
-        crc ^= 0xFFFFFFFF
+        let expected = UInt64(max(0, entry.size))
+        let placeholder = localHeader(
+            name: name, method: 0, crc: 0,
+            compressedSize: expected, size: expected)
+        try write(placeholder, to: fh)
 
-        // Write header
+        var crc: UInt32 = 0xFFFF_FFFF
+        var copied: UInt64 = 0
+        while true {
+            let chunk = try readChunk(rfh, entry.zipPath)
+            if chunk.isEmpty { break }
+            crc = updateCRC(crc, chunk)
+            try write(chunk, to: fh)
+            copied += UInt64(chunk.count)
+        }
+        crc ^= 0xFFFF_FFFF
+
         let header = localHeader(
-            name: nameData, method: 0,
-            crc: crc,
-            compSize: UInt32(fileSize),
-            uncompSize: UInt32(fileSize)
-        )
-        fh.write(header)
-
-        // Pass 2: stream file data to zip
-        rfh.seek(toFileOffset: 0)
-        while true {
-            let chunk = autoreleasepool {
-                rfh.readData(ofLength: chunkSize)
-            }
-            if chunk.isEmpty { break }
-            fh.write(chunk)
+            name: name, method: 0, crc: crc,
+            compressedSize: copied, size: copied)
+        // Same length unless the file grew past 4 GB while it was read.
+        guard header.count == placeholder.count else {
+            throw Failure.cannotRead(entry.zipPath)
         }
+        do {
+            try fh.seek(toOffset: offset)
+            try fh.write(contentsOf: header)
+            _ = try fh.seekToEnd()
+        } catch {
+            throw Failure.cannotWrite(error.localizedDescription)
+        }
+        return Record(
+            method: 0, crc: crc, compressedSize: copied, size: copied,
+            bytesWritten: UInt64(header.count) + copied)
+    }
 
-        return StoredResult(
-            crc: crc,
-            bytesWritten: UInt32(header.count)
-                + UInt32(fileSize)
-        )
+    private static func readChunk(
+        _ rfh: FileHandle, _ path: String
+    ) throws -> Data {
+        do {
+            return try autoreleasepool { () throws -> Data in
+                try rfh.read(upToCount: chunkSize) ?? Data()
+            }
+        } catch {
+            throw Failure.cannotRead(path)
+        }
+    }
+
+    /// FileHandle.write(contentsOf:) throws when the disk is full; the old
+    /// write(_:) raised an Objective-C exception, which ends the app.
+    private static func write(_ data: Data, to fh: FileHandle) throws {
+        do {
+            try fh.write(contentsOf: data)
+        } catch {
+            throw Failure.cannotWrite(error.localizedDescription)
+        }
     }
 
     // MARK: - Deflate
 
     private static func deflate(_ input: Data) -> Data {
+        // An empty buffer may have no base address.
+        guard !input.isEmpty else { return input }
         let bufSize = input.count + 1024
         var output = Data(count: bufSize)
         let written = input.withUnsafeBytes { src in
@@ -336,15 +448,31 @@ enum ZipWriter {
 
     // MARK: - CRC-32
 
-    private static func crc32(_ data: Data) -> UInt32 {
-        var crc: UInt32 = 0xFFFFFFFF
-        for byte in data {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 {
-                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1
+    /// The table of zip's CRC-32 (polynomial 0xEDB88320), a byte at a time.
+    private static let crcTable: [UInt32] = (0..<256).map { i -> UInt32 in
+        var c = UInt32(i)
+        for _ in 0..<8 {
+            c = (c & 1) != 0 ? (c >> 1) ^ 0xEDB8_8320 : c >> 1
+        }
+        return c
+    }
+
+    /// The CRC continued over `data`: start with 0xFFFFFFFF, and xor the
+    /// end result with 0xFFFFFFFF.
+    private static func updateCRC(_ crc: UInt32, _ data: Data) -> UInt32 {
+        var c = crc
+        crcTable.withUnsafeBufferPointer { table in
+            data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                for byte in bytes {
+                    c = table[Int((c ^ UInt32(byte)) & 0xFF)] ^ (c >> 8)
+                }
             }
         }
-        return crc ^ 0xFFFFFFFF
+        return c
+    }
+
+    private static func crc32(_ data: Data) -> UInt32 {
+        updateCRC(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
     }
 
     // MARK: - ZIP structure builders
@@ -355,57 +483,107 @@ enum ZipWriter {
     private static func le32(_ v: UInt32) -> Data {
         var x = v.littleEndian; return Data(bytes: &x, count: 4)
     }
+    private static func le64(_ v: UInt64) -> Data {
+        var x = v.littleEndian; return Data(bytes: &x, count: 8)
+    }
 
+    /// With a ZIP64 extra field (both sizes) when a size doesn't fit in
+    /// 32 bits.
     private static func localHeader(
         name: Data, method: UInt16, crc: UInt32,
-        compSize: UInt32, uncompSize: UInt32
+        compressedSize: UInt64, size: UInt64
     ) -> Data {
+        let zip64 = compressedSize >= max32 || size >= max32
+        var extra = Data()
+        if zip64 {
+            extra += le16(0x0001)   // ZIP64 extended information
+            extra += le16(16)
+            extra += le64(size)
+            extra += le64(compressedSize)
+        }
         var d = Data()
         d += le32(0x04034b50)   // signature
-        d += le16(20)           // version needed
+        d += le16(zip64 ? 45 : 20)  // version needed
         d += le16(0)            // flags
         d += le16(method)
         d += le16(0); d += le16(0)  // mod time/date
         d += le32(crc)
-        d += le32(compSize)
-        d += le32(uncompSize)
+        d += le32(zip64 ? UInt32(max32) : UInt32(compressedSize))
+        d += le32(zip64 ? UInt32(max32) : UInt32(size))
         d += le16(UInt16(name.count))
-        d += le16(0)            // extra length
+        d += le16(UInt16(extra.count))
         d += name
+        d += extra
         return d
     }
 
+    /// With a ZIP64 extra field holding, in this order, the size, the
+    /// compressed size and the local header's offset, each only if it
+    /// doesn't fit in 32 bits.
     private static func centralEntry(
-        name: Data, method: UInt16, crc: UInt32,
-        compSize: UInt32, uncompSize: UInt32, offset: UInt32
+        name: Data, record r: Record, offset: UInt64
     ) -> Data {
+        let bigSize = r.size >= max32
+        let bigCompressed = r.compressedSize >= max32
+        let bigOffset = offset >= max32
+        var fields = Data()
+        if bigSize { fields += le64(r.size) }
+        if bigCompressed { fields += le64(r.compressedSize) }
+        if bigOffset { fields += le64(offset) }
+        var extra = Data()
+        if !fields.isEmpty {
+            extra += le16(0x0001)   // ZIP64 extended information
+            extra += le16(UInt16(fields.count))
+            extra += fields
+        }
+        let version: UInt16 = extra.isEmpty ? 20 : 45
         var d = Data()
         d += le32(0x02014b50)   // signature
-        d += le16(20); d += le16(20)  // version made/needed
+        d += le16(version); d += le16(version)  // version made/needed
         d += le16(0)            // flags
-        d += le16(method)
+        d += le16(r.method)
         d += le16(0); d += le16(0)  // mod time/date
-        d += le32(crc)
-        d += le32(compSize)
-        d += le32(uncompSize)
+        d += le32(r.crc)
+        d += le32(bigCompressed ? UInt32(max32) : UInt32(r.compressedSize))
+        d += le32(bigSize ? UInt32(max32) : UInt32(r.size))
         d += le16(UInt16(name.count))
-        d += le16(0); d += le16(0)  // extra, comment
+        d += le16(UInt16(extra.count)); d += le16(0)  // extra, comment
         d += le16(0); d += le16(0)  // disk start, int attrs
         d += le32(0)            // ext attrs
-        d += le32(offset)
+        d += le32(bigOffset ? UInt32(max32) : UInt32(offset))
         d += name
+        d += extra
         return d
     }
 
-    private static func endOfCentralDirectory(
-        count: UInt16, cdSize: UInt32, cdOffset: UInt32
+    /// The end of central directory record, after the ZIP64 end of
+    /// central directory record and its locator when the entry count, the
+    /// directory's size or its offset doesn't fit. `zip64At` is where the
+    /// ZIP64 record starts: right after the central directory.
+    private static func endRecords(
+        count: Int, cdSize: UInt64, cdOffset: UInt64, zip64At: UInt64
     ) -> Data {
+        let zip64 = count >= max16 || cdSize >= max32 || cdOffset >= max32
         var d = Data()
+        if zip64 {
+            d += le32(0x06064b50)   // ZIP64 end of central directory
+            d += le64(44)           // size of the rest of the record
+            d += le16(45); d += le16(45)  // version made/needed
+            d += le32(0); d += le32(0)    // disk numbers
+            d += le64(UInt64(count)); d += le64(UInt64(count))
+            d += le64(cdSize)
+            d += le64(cdOffset)
+            d += le32(0x07064b50)   // ZIP64 end of central directory locator
+            d += le32(0)            // disk with the ZIP64 record
+            d += le64(zip64At)
+            d += le32(1)            // number of disks
+        }
+        let shortCount = UInt16(min(count, max16))
         d += le32(0x06054b50)   // signature
         d += le16(0); d += le16(0)  // disk numbers
-        d += le16(count); d += le16(count)
-        d += le32(cdSize)
-        d += le32(cdOffset)
+        d += le16(shortCount); d += le16(shortCount)
+        d += le32(UInt32(min(cdSize, max32)))
+        d += le32(UInt32(min(cdOffset, max32)))
         d += le16(0)            // comment length
         return d
     }

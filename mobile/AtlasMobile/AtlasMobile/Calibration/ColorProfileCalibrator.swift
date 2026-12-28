@@ -143,10 +143,10 @@ enum ColorProfileCalibrator {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return image }
-        // Drawn without flipping the context: the pixels are read back
-        // with makeImage() below, so a flip here turned the result upside
-        // down (the calibration's color preview, and the panorama Feature
-        // Refine matched against).
+        // Drawn without flipping the context: the pixels become the
+        // result image below in this top-row-first order, so a flip here
+        // turned the result upside down (the calibration's color preview,
+        // and the panorama Feature Refine matched against).
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
 
         for i in stride(from: 0, to: pixels.count, by: 4) {
@@ -165,12 +165,11 @@ enum ColorProfileCalibrator {
             pixels[i + 2] = UInt8(max(0, min(255, bOut)))
         }
 
-        guard let outCtx = CGContext(
-            data: &pixels, width: w, height: h,
-            bitsPerComponent: 8, bytesPerRow: w * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ), let result = outCtx.makeImage() else { return image }
+        // A data provider, not CGContext(data: &pixels) + makeImage():
+        // see PixelImage.
+        guard let result = PixelImage.cgImage(
+            pixels, width: w, height: h, alpha: .premultipliedLast)
+        else { return image }
         return UIImage(
             cgImage: result, scale: image.scale,
             orientation: image.imageOrientation)

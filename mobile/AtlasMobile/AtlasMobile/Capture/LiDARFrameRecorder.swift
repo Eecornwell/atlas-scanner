@@ -14,10 +14,11 @@ import simd
 /// - frames.jsonl: one LiDARFrameRecord per line, with the frame's byte
 ///   offset in frames.bin and its pose and intrinsics as in pose.json.
 ///
-/// No photo is taken. The export adds these frames' points to
-/// points3D.bin, and the coverage view shows them. A frame is about
-/// 280 KB; replaying the trajectories of three recorded sessions gave
-/// 93–126 frames a minute.
+/// No photo is taken. The coverage view, the mini-map and the session
+/// viewer show these frames' points; the export's points3D.bin is made
+/// from the scans' depth only (COLMAPExporter.unprojectDepth). A frame
+/// is about 280 KB; replaying the trajectories of three recorded
+/// sessions gave 93–126 frames a minute.
 final class LiDARFrameRecorder: @unchecked Sendable {
     static let folder = "raw/lidar_frames"
     static let dataFile = "frames.bin"

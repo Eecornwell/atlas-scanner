@@ -356,14 +356,9 @@ final class ERPTileSlicer {
             dstPx[dstOff + 3] = 255
         }
 
-        guard let dstCtx = CGContext(
-            data: &dstPx,
-            width: tileSize, height: tileSize,
-            bitsPerComponent: 8, bytesPerRow: dstStride,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-        ) else { return nil }
-
-        return dstCtx.makeImage()
+        // Not CGContext(data: &dstPx) + makeImage(): that read freed
+        // memory and crashed 3072 px exports (see PixelImage).
+        return PixelImage.cgImage(
+            dstPx, width: tileSize, height: tileSize)
     }
 }

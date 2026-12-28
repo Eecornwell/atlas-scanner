@@ -218,15 +218,10 @@ enum DualFisheyeStitcher {
     static func pixelsToImage(
         _ px: [UInt8], width: Int, height: Int
     ) -> UIImage? {
-        var buf = px
-        guard let ctx = CGContext(
-            data: &buf, width: width, height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo
-                .noneSkipLast.rawValue
-        ), let cg = ctx.makeImage()
+        // A data provider, not a CGContext over a copy of px: see
+        // PixelImage.
+        guard let cg = PixelImage.cgImage(
+            px, width: width, height: height)
         else { return nil }
         return UIImage(cgImage: cg)
     }

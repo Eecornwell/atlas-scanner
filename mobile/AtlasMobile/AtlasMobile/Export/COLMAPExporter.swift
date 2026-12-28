@@ -6,6 +6,14 @@ import simd
 import ARKit
 import UIKit
 
+/// Where the export's points3D come from (export screen, "Point cloud").
+enum ExportPointSource: String, CaseIterable {
+    /// The scans' LiDAR depth, 1.5 cm cubes (unprojectDepth).
+    case lidar
+    /// Image features triangulated with the images' poses (SfMPointCloud).
+    case sfm
+}
+
 /// How to export Insta360 images in the COLMAP model.
 enum CameraExportMode: String, CaseIterable {
     /// Dual fisheye → perspective tiles of InstaTileLayout (SIMPLE_PINHOLE),
@@ -96,6 +104,18 @@ final class COLMAPExporter {
     static var configuredTileSize: Int {
         let v = UserDefaults.standard.integer(forKey: tileSizeKey)
         return tileSizes.contains(v) ? v : tileSizes[0]
+    }
+    /// UserDefaults keys of the export screen's point cloud source
+    /// (ExportPointSource raw value) and of its LiDAR depth maps switch.
+    static let pointSourceKey = "exportPointSource"
+    static let depthMapsKey = "exportLidarDepthMaps"
+    static var configuredPointSource: ExportPointSource {
+        let raw = UserDefaults.standard.string(forKey: pointSourceKey) ?? ""
+        return ExportPointSource(rawValue: raw) ?? .lidar
+    }
+    /// On unless switched off on the export screen.
+    static var configuredDepthMaps: Bool {
+        UserDefaults.standard.object(forKey: depthMapsKey) as? Bool ?? true
     }
     static let tileFovDeg: Float = InstaTileLayout.fovDeg
     /// Memory a full-size 360 photo decode must leave, beyond the decode
@@ -235,10 +255,17 @@ final class COLMAPExporter {
     private let depthsDir: URL
     /// Side of this export's 360 tiles (configuredTileSize when made).
     private let tileSize: Int
+    /// Where points3D come from, and whether the iPhone images' LiDAR
+    /// depth maps are exported (configuredPointSource and
+    /// configuredDepthMaps when made).
+    private let pointSource: ExportPointSource
+    private let depthMaps: Bool
 
     init(sessionDirectory: URL) {
         self.sessionDirectory = sessionDirectory
         self.tileSize = Self.configuredTileSize
+        self.pointSource = Self.configuredPointSource
+        self.depthMaps = Self.configuredDepthMaps
         self.sparseDir = sessionDirectory
             .appendingPathComponent("colmap/sparse/0")
         self.imagesDir = sessionDirectory
@@ -317,13 +344,17 @@ final class COLMAPExporter {
 
     /// Writes cameras.bin, images.bin, points3D.bin, rigs.bin, and frames.bin.
     /// `onStage` receives a short description of each step, called on
-    /// the exporting thread.
+    /// the exporting thread. `onProgress` gets the share of the export
+    /// done (0...1, ExportProgressMeter), on the exporting threads.
     func export(
         scans: [ScanExportData],
         cameraConfig: MultiCameraConfig,
         cameraExportMode: CameraExportMode = .pinholeTiles,
-        onStage: ((String) -> Void)? = nil
+        onStage: ((String) -> Void)? = nil,
+        onProgress: ((Double) -> Void)? = nil
     ) throws {
+        let meter = ExportProgressMeter(
+            sfm: pointSource == .sfm, report: onProgress)
         let rcQ = simd_quatf(Self.rigCorrection)
         let rcDeg = 2 * acos(min(abs(rcQ.real), 1.0))
             * 180.0 / Float.pi
@@ -402,7 +433,8 @@ final class COLMAPExporter {
         var iphoneBlurPx: [Float?] = []
         var x5Scores: [[String: Float]] = []
         var x5Rates: [[String: Double]] = []
-        for scan in scans {
+        for (scored, scan) in scans.enumerated() {
+            meter.set(.sharpness, Double(scored) / Double(scans.count))
             autoreleasepool {
                 iphoneScores.append(scan.iphoneImageURL.flatMap {
                     Self.blurScore(imageURL: $0)
@@ -437,8 +469,7 @@ final class COLMAPExporter {
         // Expected motion blur (predictedBlurPx). The limit is at least
         // the session median, so at most about half the images go.
         let blurs = iphoneBlurPx.compactMap { $0 }.sorted()
-        let blurMedian = blurs.isEmpty ? 0 : blurs[blurs.count / 2]
-        let blurLimit = max(Self.iphoneMaxBlurPx, blurMedian)
+        let (blurLimit, blurMedian) = Self.iphoneBlurLimit(iphoneBlurPx)
         let blurLine = blurs.isEmpty
             ? "iPhone motion blur: no estimate (needs frame times,"
                 + " the trajectory and EXIF exposure times)"
@@ -468,22 +499,16 @@ final class COLMAPExporter {
             if let url = scan.iphoneImageURL,
                fm.fileExists(atPath: url.path)
             {
+                kept.iphoneDropReason = Self.iphoneBlurReason(
+                    score: iphoneScores[i], blurPx: iphoneBlurPx[i],
+                    limit: blurLimit)
                 let lowScore = iphoneScores[i].map {
                     $0 < Self.blurThreshold
                 } ?? false
-                if let px = iphoneBlurPx[i] {
-                    if px > blurLimit {
-                        kept.iphoneDropReason = String(
-                            format: "motion blur %.1f px", px)
-                    } else if lowScore {
-                        lowScoreKept += 1
-                    }
-                } else {
+                if iphoneBlurPx[i] == nil {
                     scoreOnly += 1
-                    if lowScore, let score = iphoneScores[i] {
-                        kept.iphoneDropReason = String(
-                            format: "sharpness %.0f", score)
-                    }
+                } else if lowScore, kept.iphoneDropReason == nil {
+                    lowScoreKept += 1
                 }
             } else {
                 kept.iphoneDropReason = "no image"
@@ -520,6 +545,37 @@ final class COLMAPExporter {
                     + " at most %.1f px of predicted blur (little"
                     + " texture, e.g. plain walls)",
                 Self.blurThreshold, scoreOnly, lowScoreKept, blurLimit)
+            print("[Export] \(line)")
+            ExportTrace.note(line)
+        }
+        // The choices made in the photo review (PhotoReviewView): a photo
+        // kept there goes in whatever its blur, one left out there
+        // doesn't. As before, no photo at all becomes all of them.
+        let review = PhotoReview.load(sessionDirectory: sessionDirectory)
+        if !review.decisions.isEmpty {
+            var keptFlagged = 0
+            var leftOutKept = 0
+            for j in filteredScans.indices
+            where filteredScans[j].iphoneDropReason != "no image" {
+                switch review.decisions[filteredScans[j].scanName] {
+                case .keep?:
+                    if filteredScans[j].iphoneDropReason != nil {
+                        keptFlagged += 1
+                    }
+                    filteredScans[j].iphoneDropReason = nil
+                case .drop?:
+                    if filteredScans[j].iphoneDropReason == nil {
+                        leftOutKept += 1
+                    }
+                    filteredScans[j].iphoneDropReason =
+                        Self.reviewDropReason
+                case nil:
+                    break
+                }
+            }
+            let line = "photo review: \(review.decisions.count) choices;"
+                + " kept \(keptFlagged) photos the blur check leaves out,"
+                + " left out \(leftOutKept) it keeps"
             print("[Export] \(line)")
             ExportTrace.note(line)
         }
@@ -669,9 +725,13 @@ final class COLMAPExporter {
             )
         }
 
+        meter.set(.sharpness, 1)
         onStage?("writing sparse model (\(Self.memorySummary()))")
         do {
-            let (imageEntries, allPoints) =
+            let useSfM = pointSource == .sfm
+            // With SfM the LiDAR points are only made if SfM finds too
+            // few points (below).
+            let (imageEntries, lidarPoints) =
                 buildImageEntriesAndPoints(
                     scans: filteredScans,
                     cameraConfig: cameraConfig,
@@ -680,11 +740,45 @@ final class COLMAPExporter {
                     fisheyeCameraIds: fisheyeCameraIds,
                     trajectory: trajectory,
                     imgW: imgW_l, imgH: imgH_l,
-                    rearCentre: rearCentre
+                    rearCentre: rearCentre,
+                    lidar: !useSfM,
+                    progress: { f in
+                        meter.set(.points, useSfM ? 0.02 * f : f)
+                    }
                 )
 
             try writeImagesBin(entries: imageEntries)
+            var allPoints = lidarPoints
+            if useSfM {
+                onStage?("SfM points (\(Self.memorySummary()))")
+                let sfm = sfmPoints(
+                    scans: filteredScans, frameK: frameK,
+                    fallbackK: iphoneK,
+                    progress: { f in
+                        meter.set(.points, 0.02 + 0.98 * f)
+                    })
+                if sfm.count >= Self.minSfMPoints {
+                    allPoints = sfm
+                } else {
+                    let line = "SfM found \(sfm.count) points, fewer than"
+                        + " \(Self.minSfMPoints): LiDAR points instead"
+                    print("[Export] \(line)")
+                    ExportTrace.note(line)
+                    allPoints = buildImageEntriesAndPoints(
+                        scans: filteredScans,
+                        cameraConfig: cameraConfig,
+                        iphoneCameraId: iphoneCameraId,
+                        tileCameraIds: tileCameraIds,
+                        fisheyeCameraIds: fisheyeCameraIds,
+                        trajectory: trajectory,
+                        imgW: imgW_l, imgH: imgH_l,
+                        rearCentre: rearCentre,
+                        lidar: true, progress: nil
+                    ).points
+                }
+            }
             try writePoints3DBin(points: allPoints)
+            meter.set(.points, 1)
 
             if hasInsta360 {
                 try writeRigsBin(
@@ -712,8 +806,51 @@ final class COLMAPExporter {
             iphoneW: imgW_p,
             iphoneH: imgH_p,
             iphoneMaps: iphoneMaps,
+            meter: meter,
             onStage: onStage
         )
+        meter.set(.images, 1)
+    }
+
+    /// SfM finding fewer points than this falls back to LiDAR.
+    static let minSfMPoints = 500
+
+    /// points3D from the exported iPhone images' features (SfMPointCloud),
+    /// with each image's own camera: the raw JPEG with its frame's
+    /// intrinsics (`frameK`, else `fallbackK`) and the pose images.bin
+    /// gives it. Notes the result in the trace.
+    private func sfmPoints(
+        scans: [ScanExportData],
+        frameK: [String: IphoneCommonCamera.Intrinsics],
+        fallbackK: IphoneCommonCamera.Intrinsics,
+        progress: ((Double) -> Void)?
+    ) -> [ColoredPoint] {
+        var views: [SfMPointCloud.View] = []
+        for scan in scans where scan.exportsIphoneImage {
+            guard let url = scan.iphoneImageURL,
+                  FileManager.default.fileExists(atPath: url.path)
+            else { continue }
+            // As buildImageEntriesAndPoints poses the iPhone image.
+            let (rLand, tMat) = Self.arkitToColmapW2C(scan.arkitPose)
+            let tLand = SIMD3(tMat.columns.3.x, tMat.columns.3.y,
+                              tMat.columns.3.z)
+            let r = Self.portraitRotation * rLand
+            let t = Self.portraitRotation * tLand
+            let k = frameK[scan.scanName] ?? fallbackK
+            views.append(SfMPointCloud.View(
+                url: url,
+                fx: Double(k.fx), fy: Double(k.fy),
+                cx: Double(k.cx), cy: Double(k.cy),
+                R: SfMPointCloud.double(r),
+                t: SIMD3<Double>(Double(t.x), Double(t.y), Double(t.z))))
+        }
+        let result = SfMPointCloud.build(views: views, progress: progress)
+        let line = "points3D: " + result.summary
+        print("[Export] \(line)")
+        ExportTrace.note(line)
+        return result.points.map {
+            ColoredPoint(position: $0.position, r: $0.r, g: $0.g, b: $0.b)
+        }
     }
 
     // MARK: - cameras.bin
@@ -780,17 +917,22 @@ final class COLMAPExporter {
         fisheyeCameraIds: [(front: UInt32, back: UInt32)],
         trajectory: [(timestamp: Double, pose: simd_float4x4)]?,
         imgW: Int, imgH: Int,
-        rearCentre: SIMD3<Float>
+        rearCentre: SIMD3<Float>,
+        lidar: Bool = true,
+        progress: ((Double) -> Void)? = nil
     ) -> (entries: [ImageEntry], points: [ColoredPoint]) {
         var entries: [ImageEntry] = []
         var imageId: UInt32 = 1
         var grid = LidarVoxelGrid(size: Self.lidarVoxelSize)
         var tested = 0
         var framesWithPoints = 0
+        var scansDone = 0
 
         let faceRotations = Self.computeFaceRotations()
 
         for scan in scans {
+            scansDone += 1
+            progress?(Double(scansDone) / Double(max(1, scans.count)))
             let T_wc = scan.arkitPose  // ARKit camera-to-world (4x4)
             let (R_w2c_landscape, t_w2c_mat) = Self.arkitToColmapW2C(T_wc)
             let t_w2c_landscape = SIMD3(
@@ -898,14 +1040,17 @@ final class COLMAPExporter {
                 }
             }
 
-            autoreleasepool {
-                let before = grid.samples
-                tested += unprojectDepth(
-                    scan: scan, imgW: imgW, imgH: imgH, into: &grid)
-                if grid.samples > before { framesWithPoints += 1 }
+            if lidar {
+                autoreleasepool {
+                    let before = grid.samples
+                    tested += unprojectDepth(
+                        scan: scan, imgW: imgW, imgH: imgH, into: &grid)
+                    if grid.samples > before { framesWithPoints += 1 }
+                }
             }
         }
 
+        guard lidar else { return (entries, []) }
         let points = grid.points()
         let line = String(
             format: "points3D: %ld LiDAR points (%.1f cm cubes) from"
@@ -1464,13 +1609,19 @@ final class COLMAPExporter {
         iphoneW: Int,
         iphoneH: Int,
         iphoneMaps: [String: IphoneCommonCamera.Map],
+        meter: ExportProgressMeter,
         onStage: ((String) -> Void)? = nil
     ) throws {
         let fm = FileManager.default
         let iphoneFaceDir = imagesDir.appendingPathComponent("face_iphone")
         let masksDir = sessionDirectory.appendingPathComponent("colmap/masks")
         try fm.createDirectory(at: iphoneFaceDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: depthsDir, withIntermediateDirectories: true)
+        // No depths folder without depth maps: tools take an empty one
+        // for missing files.
+        if depthMaps {
+            try fm.createDirectory(
+                at: depthsDir, withIntermediateDirectories: true)
+        }
         try fm.createDirectory(at: masksDir, withIntermediateDirectories: true)
 
         let slicer = ERPTileSlicer(
@@ -1547,6 +1698,7 @@ final class COLMAPExporter {
             }
         }
         slicer.clearCaches()
+        meter.set(.masks, 1)
 
         print("[Export] mem after masks: "
             + "\(Self.memoryMB())MB")
@@ -1593,7 +1745,6 @@ final class COLMAPExporter {
         // Every image keeps the exposure EXIF of the photo it comes from
         // (ExposureMetadata), for PPISP. The trace records the first
         // iPhone and 360 values, so an export shows whether they're there.
-        var iphoneExposureNoted = false
         var insta360ExposureNoted = false
         func noteExposure(_ what: String, _ exif: [String: Any],
                           _ scanName: String) {
@@ -1610,101 +1761,99 @@ final class COLMAPExporter {
         var fullDecodeSize = (0, 0)
         var reducedDecodeSize = (0, 0)
 
-        var scanIdx = 0
-        for scan in scans { autoreleasepool {
-            let mem = Self.memoryMB()
+        // All-white masks (white = valid), encoded once per size.
+        let iphoneWhiteMask = hasInsta360
+            ? Self.whiteMaskPNG(width: iphoneW, height: iphoneH) : nil
+        let tileWhiteMask = hasInsta360 && !useFisheye
+            ? Self.whiteMaskPNG(width: tileSize, height: tileSize) : nil
+        if hasInsta360 && !useFisheye {
+            for faceIdx in 0..<InstaTileLayout.count {
+                let face = String(format: "face_%02d", faceIdx)
+                try? fm.createDirectory(
+                    at: imagesDir.appendingPathComponent(face),
+                    withIntermediateDirectories: true)
+                try? fm.createDirectory(
+                    at: masksDir.appendingPathComponent(face),
+                    withIntermediateDirectories: true)
+            }
+        }
+
+        // iPhone images, their masks and depth maps: several scans at a
+        // time, as many as there are CPU cores and memory allows (build
+        // 12t; before, one scan at a time on one core).
+        for scan in scans where scan.exportsIphoneImage {
+            guard let src = scan.iphoneImageURL,
+                  fm.fileExists(atPath: src.path)
+            else { continue }
+            noteExposure(
+                "iPhone", ExposureMetadata.subset(fileAt: src),
+                scan.scanName)
+            break
+        }
+        // The progress bar's share of each image: an iPhone image counts
+        // 1, a 360 photo its decode (2) and its tiles (2 each at 2048 px,
+        // by pixel count at other sizes) or its 2 fisheye images.
+        let photoCount = scans.filter { !$0.insta360ImageURLs.isEmpty }.count
+        let tileScale = Double(tileSize * tileSize) / Double(2048 * 2048)
+        let photoUnits = useFisheye
+            ? 6.0 : 2.0 + Double(InstaTileLayout.count) * 2.0 * tileScale
+        let iphoneUnits = Double(scans.filter(\.exportsIphoneImage).count)
+        meter.beginImages(
+            totalUnits: iphoneUnits + Double(photoCount) * photoUnits)
+
+        if !depthMaps {
+            let line = "LiDAR depth maps left out (export setting)"
+            print("[Export] \(line)")
+            ExportTrace.note(line)
+        }
+        let iphoneStart = Date()
+        let iphoneWorkers = Self.workerCount(
+            bytesEach: Self.iphoneWorkBytes(width: iphoneW, height: iphoneH),
+            limit: scans.count)
+        onStage?("iPhone images: \(scans.count) scans, \(iphoneWorkers)"
+            + " at a time (\(Self.memorySummary()))")
+        let iphoneDone = ExportWorkCounter(total: scans.count, every: 50)
+        ExportWork.run(count: scans.count, workers: iphoneWorkers) { i in
+            let scan = scans[i]
+            exportIphoneFrame(
+                scan, map: iphoneMaps[scan.scanName],
+                width: iphoneW, height: iphoneH,
+                imageDir: iphoneFaceDir,
+                maskDir: hasInsta360 ? iphoneMaskDir : nil,
+                whiteMask: iphoneWhiteMask,
+                depthMaps: depthMaps)
+            if scan.exportsIphoneImage {
+                meter.addImageWork(1)
+            }
+            if let done = iphoneDone.finish() {
+                onStage?("iPhone images: \(done) of \(scans.count)"
+                    + " (\(Self.memorySummary()))")
+            }
+        }
+        let iphoneSeconds = Date().timeIntervalSince(iphoneStart)
+
+        // 360 photos one at a time; each photo's tiles several at a time.
+        let photoScans = scans.filter { !$0.insta360ImageURLs.isEmpty }
+        let photoStart = Date()
+        var mostTileWorkers = 0
+        var photoIdx = 0
+        for scan in photoScans { autoreleasepool {
+            photoIdx += 1
             let mode = useFisheye ? "fisheye" : "tiles"
-            print("[Export] scan \(scanIdx)"
-                + "/\(scans.count)"
-                + " \(scan.scanName)"
-                + " mem=\(mem)MB \(mode)")
-            onStage?("scan \(scanIdx + 1)/\(scans.count)"
-                + " iPhone (\(Self.memorySummary()))")
+            print("[Export] 360 photo \(photoIdx)/\(photoScans.count)"
+                + " \(scan.scanName) mem=\(Self.memoryMB())MB \(mode)")
+            onStage?("360 photo \(photoIdx)/\(photoScans.count)"
+                + " \(scan.scanName) (\(Self.memorySummary()))")
 
             // Do not post didReceiveMemoryWarningNotification here.
             // NotificationCenter runs observers on the posting thread,
             // so UIKit, SwiftUI and SDK observers would run on this
             // background export thread. Real memory warnings come
             // from the system on the main thread.
-            if scanIdx > 0, scanIdx % 10 == 0 {
+            if photoIdx % 10 == 0 {
                 URLCache.shared.removeAllCachedResponses()
-                print("[Export] cache flush at scan"
-                    + " \(scanIdx) mem=\(mem)MB")
-            }
-            scanIdx += 1
-            // iPhone RGB + mask, resampled to the shared camera
-            // (IphoneCommonCamera) unless its frame already matches it.
-            var iphoneMap = iphoneMaps[scan.scanName]
-            if iphoneMap?.isIdentity(width: iphoneW, height: iphoneH)
-                == true
-            {
-                iphoneMap = nil
-            }
-            if scan.exportsIphoneImage, let src = scan.iphoneImageURL,
-               fm.fileExists(atPath: src.path)
-            {
-                let dst = iphoneFaceDir.appendingPathComponent(
-                    "\(scan.scanName).jpg"
-                )
-                let exif = ExposureMetadata.subset(fileAt: src)
-                if let map = iphoneMap {
-                    if !IphoneResampler.resampleJPEG(
-                        from: src, to: dst, map: map,
-                        width: iphoneW, height: iphoneH,
-                        quality: ExposureMetadata.jpegQuality, exif: exif)
-                    {
-                        let line = "\(scan.scanName): iPhone image"
-                            + " not resampled, copied unchanged"
-                        print("[Export] \(line)")
-                        ExportTrace.note(line)
-                        try? fm.removeItem(at: dst)
-                        try? fm.copyItem(at: src, to: dst)
-                    }
-                } else {
-                    try? fm.copyItem(at: src, to: dst)
-                }
-                if !iphoneExposureNoted {
-                    iphoneExposureNoted = true
-                    noteExposure("iPhone", exif, scan.scanName)
-                }
-
-                if hasInsta360 {
-                    Self.writeWhiteMask(
-                        to: iphoneMaskDir.appendingPathComponent(
-                            "\(scan.scanName).png"),
-                        width: iphoneW,
-                        height: iphoneH)
-                }
             }
 
-            // Smoothed depth, resampled like its image (landscape map).
-            if scan.exportsIphoneImage, let src = scan.smoothedDepthBinURL,
-               fm.fileExists(atPath: src.path)
-            {
-                let dst = depthsDir.appendingPathComponent(
-                    "\(scan.scanName)_depth_smoothed.bin"
-                )
-                if let map = iphoneMap {
-                    if !IphoneResampler.resampleDepth(
-                        from: src, to: dst, map: map,
-                        landscapeW: iphoneH, landscapeH: iphoneW,
-                        depthW: Self.lidarW, depthH: Self.lidarH)
-                    {
-                        print("[Export] \(scan.scanName): depth map"
-                            + " not resampled, copied unchanged")
-                        try? fm.removeItem(at: dst)
-                        try? fm.copyItem(at: src, to: dst)
-                    }
-                } else {
-                    try? fm.copyItem(at: src, to: dst)
-                }
-            }
-
-            // Insta360 images
-            if !scan.insta360ImageURLs.isEmpty {
-                onStage?("scan \(scanIdx)/\(scans.count)"
-                    + " 360 image (\(Self.memorySummary()))")
-            }
             for (camId, erpURL) in scan.insta360ImageURLs {
                 let camTiles = precomputedMaskTiles[camId]
                 // Written into every tile and fisheye image of this photo.
@@ -2018,85 +2167,34 @@ final class COLMAPExporter {
                         // photo's factory calibration.
                         let calib = lensCalibration(erpURL)
 
-                        for faceIdx in 0..<InstaTileLayout.count {
-                            autoreleasepool {
-                                let faceDir = imagesDir
-                                    .appendingPathComponent(
-                                        String(
-                                            format:
-                                                "face_%02d",
-                                            faceIdx))
-                                try? fm.createDirectory(
-                                    at: faceDir,
-                                    withIntermediateDirectories:
-                                        true)
-                                let dst = faceDir
-                                    .appendingPathComponent(
-                                        "\(scan.scanName)"
-                                        + ".jpg")
-
-                                if var tilePx =
-                                    DualFisheyeStitcher
-                                        .sliceTileFromDualFisheye(
-                                            srcPx: src.px,
-                                            srcW: src.w,
-                                            srcH: src.h,
-                                            tileSize: ts,
-                                            faceRotation:
-                                                faceRots[
-                                                    faceIdx],
-                                            tileFovDeg: fov,
-                                            rollDeg: roll,
-                                            calibration: calib,
-                                            rearLens: InstaTileLayout
-                                                .views[faceIdx]
-                                                .rearLens,
-                                            antialias: true)
-                                {
-                                    if let cp =
-                                        colorProfile
-                                    {
-                                        ColorProfileCalibrator
-                                            .applyInPlace(
-                                                cp,
-                                                pixels:
-                                                    &tilePx)
-                                    }
-                                    Self.writeJPEGFromPixels(
-                                        &tilePx,
-                                        width: ts,
-                                        height: ts,
-                                        quality: ExposureMetadata.jpegQuality,
-                                        exif: exposureExif,
-                                        to: dst)
-                                }
-
-                                let maskFaceDir = masksDir
-                                    .appendingPathComponent(
-                                        String(
-                                            format:
-                                                "face_%02d",
-                                            faceIdx))
-                                try? fm.createDirectory(
-                                    at: maskFaceDir,
-                                    withIntermediateDirectories:
-                                        true)
-                                let mskDst = maskFaceDir
-                                    .appendingPathComponent(
-                                        "\(scan.scanName)"
-                                        + ".png")
-                                if let png =
-                                    camTiles?[faceIdx]
-                                {
-                                    try? png.write(
-                                        to: mskDst)
-                                } else {
-                                    Self.writeWhiteMask(
-                                        to: mskDst,
-                                        width: ts,
-                                        height: ts)
-                                }
-                            }
+                        // Several tiles at a time (build 12t), as many as
+                        // there are CPU cores and memory allows; the
+                        // photo's pixels are shared, read only.
+                        let tileWorkers = Self.workerCount(
+                            bytesEach: Self.tileWorkBytes(tileSize: ts),
+                            limit: InstaTileLayout.count)
+                        mostTileWorkers = max(mostTileWorkers, tileWorkers)
+                        let name = scan.scanName
+                        ExportWork.run(
+                            count: InstaTileLayout.count,
+                            workers: tileWorkers
+                        ) { faceIdx in
+                            let face = String(format: "face_%02d", faceIdx)
+                            let dst = imagesDir
+                                .appendingPathComponent(face)
+                                .appendingPathComponent(name + ".jpg")
+                            let mskDst = masksDir
+                                .appendingPathComponent(face)
+                                .appendingPathComponent(name + ".png")
+                            Self.writeDualFisheyeTile(
+                                face: faceIdx, source: src,
+                                tileSize: ts, tileFovDeg: fov,
+                                faceRotation: faceRots[faceIdx],
+                                rollDeg: roll, calibration: calib,
+                                colorProfile: colorProfile,
+                                exif: exposureExif, to: dst,
+                                mask: camTiles?[faceIdx] ?? tileWhiteMask,
+                                maskURL: mskDst)
                         }
                     } else {
                         // Pre-stitched ERP — use remap
@@ -2164,7 +2262,9 @@ final class COLMAPExporter {
                     }
                 }
             }
+            meter.addImageWork(photoUnits)
         } }
+        let photoSeconds = Date().timeIntervalSince(photoStart)
 
         if fullDecodes + reducedDecodes > 0 {
             var line = "360 tiles: \(tileSize) px"
@@ -2181,6 +2281,151 @@ final class COLMAPExporter {
             print("[Export] \(line)")
             ExportTrace.note(line)
         }
+        var timing = String(
+            format: "images: %ld iPhone scans in %.0f s, %ld at a time",
+            scans.count, iphoneSeconds, iphoneWorkers)
+        timing += String(
+            format: "; %ld 360 photos in %.0f s",
+            photoScans.count, photoSeconds)
+        if mostTileWorkers > 0 {
+            timing += ", up to \(mostTileWorkers) tiles at a time"
+        }
+        print("[Export] \(timing)")
+        ExportTrace.note(timing)
+    }
+
+    /// One 360 tile of a dual-fisheye photo: the tile (colour profile
+    /// applied) as a JPEG with the photo's exposure EXIF, and its mask.
+    /// Reads `source` only, so several tiles can be made at once.
+    private static func writeDualFisheyeTile(
+        face faceIdx: Int,
+        source src: (px: [UInt8], w: Int, h: Int),
+        tileSize ts: Int,
+        tileFovDeg fov: Float,
+        faceRotation: simd_float3x3,
+        rollDeg roll: Float,
+        calibration calib: InstaLensCalibration?,
+        colorProfile: ColorProfile?,
+        exif: [String: Any],
+        to dst: URL,
+        mask: Data?,
+        maskURL: URL
+    ) {
+        if var tilePx = DualFisheyeStitcher.sliceTileFromDualFisheye(
+            srcPx: src.px, srcW: src.w, srcH: src.h,
+            tileSize: ts,
+            faceRotation: faceRotation,
+            tileFovDeg: fov,
+            rollDeg: roll,
+            calibration: calib,
+            rearLens: InstaTileLayout.views[faceIdx].rearLens,
+            antialias: true)
+        {
+            if let cp = colorProfile {
+                ColorProfileCalibrator.applyInPlace(cp, pixels: &tilePx)
+            }
+            writeJPEGFromPixels(
+                &tilePx, width: ts, height: ts,
+                quality: ExposureMetadata.jpegQuality,
+                exif: exif, to: dst)
+        }
+        if let mask {
+            try? mask.write(to: maskURL)
+        }
+    }
+
+    /// One scan's iPhone image, resampled to the shared camera
+    /// (IphoneCommonCamera) unless its frame already matches it, its
+    /// all-white mask when the export has 360 images (`maskDir`), and, with
+    /// `depthMaps`, its smoothed depth map, resampled like the image
+    /// (landscape map). Several scans can be done at once.
+    private func exportIphoneFrame(
+        _ scan: ScanExportData,
+        map frameMap: IphoneCommonCamera.Map?,
+        width iphoneW: Int, height iphoneH: Int,
+        imageDir: URL, maskDir: URL?, whiteMask: Data?,
+        depthMaps: Bool
+    ) {
+        guard scan.exportsIphoneImage else { return }
+        let fm = FileManager.default
+        var iphoneMap = frameMap
+        if iphoneMap?.isIdentity(width: iphoneW, height: iphoneH) == true {
+            iphoneMap = nil
+        }
+        if let src = scan.iphoneImageURL, fm.fileExists(atPath: src.path) {
+            let dst = imageDir.appendingPathComponent(
+                "\(scan.scanName).jpg")
+            let exif = ExposureMetadata.subset(fileAt: src)
+            if let map = iphoneMap {
+                let resampled = IphoneResampler.resampleJPEG(
+                    from: src, to: dst, map: map,
+                    width: iphoneW, height: iphoneH,
+                    quality: ExposureMetadata.jpegQuality, exif: exif)
+                if !resampled {
+                    let line = "\(scan.scanName): iPhone image"
+                        + " not resampled, copied unchanged"
+                    print("[Export] \(line)")
+                    ExportTrace.note(line)
+                    try? fm.removeItem(at: dst)
+                    try? fm.copyItem(at: src, to: dst)
+                }
+            } else {
+                try? fm.copyItem(at: src, to: dst)
+            }
+            if let maskDir, let whiteMask {
+                try? whiteMask.write(to: maskDir.appendingPathComponent(
+                    "\(scan.scanName).png"))
+            }
+        }
+
+        if depthMaps, let src = scan.smoothedDepthBinURL,
+           fm.fileExists(atPath: src.path)
+        {
+            let dst = depthsDir.appendingPathComponent(
+                "\(scan.scanName)_depth_smoothed.bin")
+            if let map = iphoneMap {
+                let resampled = IphoneResampler.resampleDepth(
+                    from: src, to: dst, map: map,
+                    landscapeW: iphoneH, landscapeH: iphoneW,
+                    depthW: Self.lidarW, depthH: Self.lidarH)
+                if !resampled {
+                    print("[Export] \(scan.scanName): depth map"
+                        + " not resampled, copied unchanged")
+                    try? fm.removeItem(at: dst)
+                    try? fm.copyItem(at: src, to: dst)
+                }
+            } else {
+                try? fm.copyItem(at: src, to: dst)
+            }
+        }
+    }
+
+    /// How many images or tiles to make at once: one per CPU core, at
+    /// most `limit`, and only as many as fit in the memory iOS still
+    /// allows the app, less parallelReserveMB, at `bytesEach` each. At
+    /// least one.
+    static func workerCount(bytesEach: Int, limit: Int) -> Int {
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        let room = os_proc_available_memory()
+            - parallelReserveMB * 1024 * 1024
+        let byMemory = room / max(1, bytesEach)
+        return max(1, min(cores, limit, byMemory))
+    }
+
+    /// Memory kept free when several images are made at once.
+    static let parallelReserveMB = 600
+
+    /// Memory one iPhone image takes while it is resampled: the decoded
+    /// image, its RGBA copy, the Float pass between the two axes, the
+    /// output and the JPEG encoder's copy (28 bytes a pixel), plus 8 MB.
+    static func iphoneWorkBytes(width: Int, height: Int) -> Int {
+        width * height * 28 + 8 * 1024 * 1024
+    }
+
+    /// Memory one tile takes while it is made: its RGBA pixels and the
+    /// JPEG encoder's copy (8 bytes a pixel), plus 16 MB.
+    static func tileWorkBytes(tileSize: Int) -> Int {
+        tileSize * tileSize * 8 + 16 * 1024 * 1024
     }
 
     /// Whether a width x height 360 photo can be decoded at full size:
@@ -2247,7 +2492,15 @@ final class COLMAPExporter {
     private static func writeWhiteMask(
         to url: URL, width: Int, height: Int
     ) {
-        autoreleasepool {
+        if let data = whiteMaskPNG(width: width, height: height) {
+            try? data.write(to: url)
+        }
+    }
+
+    /// The PNG of an all-white width×height mask. The export makes one per
+    /// image size and writes it for every image of that size.
+    private static func whiteMaskPNG(width: Int, height: Int) -> Data? {
+        autoreleasepool { () -> Data? in
             // One pixel per point, 8 bits per channel. The default
             // format uses the screen scale (3x) and can pick a 16-bit
             // wide-colour buffer, so each mask came out 3x the size of
@@ -2263,27 +2516,30 @@ final class COLMAPExporter {
                 UIColor.white.setFill()
                 UIRectFill(CGRect(x: 0, y: 0, width: width, height: height))
             }
-            if let data = img.pngData() {
-                try? data.write(to: url)
-            }
+            return img.pngData()
         }
     }
 
-    /// `exif` is the source photo's exposure EXIF (ExposureMetadata).
+    /// `exif` is the source photo's exposure EXIF (ExposureMetadata). The
+    /// context, its image and the encoding all happen inside
+    /// withUnsafeMutableBytes, where the pixel pointer is valid
+    /// (PixelImage).
     private static func writeJPEGFromPixels(
         _ px: inout [UInt8],
         width: Int, height: Int,
         quality: CGFloat, exif: [String: Any] = [:], to url: URL
     ) {
-        guard let ctx = CGContext(
-            data: &px, width: width, height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo
-                .noneSkipLast.rawValue
-        ), let cg = ctx.makeImage() else { return }
-        writeJPEG(cg, quality: quality, exif: exif, to: url)
+        px.withUnsafeMutableBytes { buf in
+            guard let ctx = CGContext(
+                data: buf.baseAddress, width: width, height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo
+                    .noneSkipLast.rawValue
+            ), let cg = ctx.makeImage() else { return }
+            writeJPEG(cg, quality: quality, exif: exif, to: url)
+        }
     }
 
     private static func writeJPEG(
@@ -2626,8 +2882,8 @@ final class COLMAPExporter {
     /// unknown). Nil without a frame time inside the trajectory or an
     /// exposure time. The sharpness score misses this blur in textured
     /// rooms: in 2026-11-17_14-36-17 it dropped 1 of 99 frames, while 29
-    /// had over 5 px.
-    private static func predictedBlurPx(
+    /// had over 5 px. Also used by the photo review (PhotoReviewData).
+    static func predictedBlurPx(
         scan: ScanExportData,
         trajectory: [(timestamp: Double, pose: simd_float4x4)]?,
         imgW: Int
@@ -2686,6 +2942,54 @@ final class COLMAPExporter {
         guard !z.isEmpty else { return nil }
         z.sort()
         return z[z.count / 2]
+    }
+
+    // The iPhone photos' blur check, shared by export() and the photo
+    // review (PhotoReviewData), so the review shows what the export does.
+
+    /// The motion-blur limit of a session's photos (predictedBlurPx of
+    /// each, nil without an estimate): iphoneMaxBlurPx, or the session's
+    /// median if higher, so at most about half of them go.
+    static func iphoneBlurLimit(
+        _ blurPx: [Float?]
+    ) -> (limit: Float, median: Float) {
+        let blurs = blurPx.compactMap { $0 }.sorted()
+        let median = blurs.isEmpty ? 0 : blurs[blurs.count / 2]
+        return (max(iphoneMaxBlurPx, median), median)
+    }
+
+    /// Why the blur check leaves out an iPhone photo, or nil if it keeps
+    /// it. The predicted motion blur decides when there is an estimate;
+    /// the sharpness score (under blurThreshold) only without one, as it
+    /// is low for sharp photos of plain walls too. A photo that can't be
+    /// scored is kept.
+    static func iphoneBlurReason(
+        score: Float?, blurPx: Float?, limit: Float
+    ) -> String? {
+        if let px = blurPx {
+            return px > limit
+                ? String(format: "motion blur %.1f px", px) : nil
+        }
+        if let s = score, s < blurThreshold {
+            return String(format: "sharpness %.0f", s)
+        }
+        return nil
+    }
+
+    /// iphoneDropReason of a photo left out in the photo review.
+    static let reviewDropReason = "left out in review"
+
+    /// The iPhone photos' width in the sensor's landscape frame, as
+    /// export() takes it from the first scan: the height of its saved
+    /// JPEG (which is portrait), else pose.json's imageWidth.
+    /// predictedBlurPx scales the focal length to it.
+    static func landscapeImageWidth(_ first: ScanExportData) -> Int {
+        if let url = first.iphoneImageURL,
+           let size = imageDimensions(url)
+        {
+            return size.height
+        }
+        return first.imageWidth
     }
 
     static func blurScore(
@@ -3325,8 +3629,9 @@ struct ScanExportData {
     /// trajectory's clock), or nil if unknown.
     var frameTimestamp: Double? = nil
     /// Why the export leaves out this scan's iPhone image and its depth
-    /// map (blur, missing file), or nil if they're exported. The scan's
-    /// 360 shots and LiDAR points are exported either way.
+    /// map (blur, missing file, the photo review), or nil if they're
+    /// exported. The scan's 360 shots and LiDAR points are exported
+    /// either way.
     var iphoneDropReason: String? = nil
 
     /// Whether the export writes this scan's iPhone image.
@@ -3483,11 +3788,6 @@ enum ARKitTrackingCheck {
         let corrections: [Correction]
         let limitedScans: [LimitedScan]
         let summary: String
-
-        var hasIssues: Bool {
-            !jumps.isEmpty || !limitedScans.isEmpty
-                || corrections.contains(where: \.large)
-        }
     }
 
     /// A step over 5 cm between consecutive 60 Hz poses (over 3 m/s)
@@ -3651,6 +3951,235 @@ enum ARKitTrackingCheck {
     }
 }
 
+// MARK: - Pose advice
+
+extension ARKitTrackingCheck {
+    /// What a session's poses need before training. The processing
+    /// pipeline trains an uploaded model's poses as they are unless Bundle
+    /// Adjust COLMAP Model is on (BUNDLE_ADJUST_COLMAP_MODEL, default off):
+    /// bundle_adjust_model.py then re-aligns the poses to the photos and,
+    /// at a large correction, keeps only the part with the most images.
+    enum PoseNeed {
+        /// No corrections during the scans: fine to train as they are.
+        case steady
+        /// Corrections or limited tracking: turn bundle adjustment on.
+        case refine
+        /// A large correction: bundle adjustment also leaves a part out.
+        case split
+    }
+
+    struct PoseAdvice {
+        let need: PoseNeed
+        let title: String
+        let text: String
+    }
+
+    /// For the export screen and the session summary, from the check's
+    /// counts and its largest correction.
+    static func poseAdvice(
+        corrections: Int, large: Int, limited: Int,
+        largestShiftCm: Float, largestYawDeg: Float
+    ) -> PoseAdvice {
+        let need: PoseNeed
+        let title: String
+        var text: String
+        if large > 0 {
+            need = .split
+            title = "Part of the session won't line up"
+            text = large == 1
+                ? "ARKit made a large correction"
+                : "ARKit made \(large) large corrections"
+            text += String(
+                format: " (at least %.0f cm or %.1f°), so the scans on either"
+                    + " side of one don't line up.",
+                TrackingCorrection.largeShiftM * 100,
+                TrackingCorrection.largeYawDeg)
+            text += " With Bundle Adjust COLMAP Model on, processing keeps"
+            text += " the part with the most images (named below) and"
+            text += " re-aligns its poses to the photos. With it off, every"
+            text += " scan is trained as it is and the parts can show twice."
+            text += " To keep the rest, scan that part again."
+        } else if corrections > 0 || limited > 0 {
+            need = .refine
+            title = "Poses need refining"
+            text = ""
+            if corrections > 0 {
+                text = corrections == 1
+                    ? "ARKit corrected its position once"
+                    : "ARKit corrected its position \(corrections) times"
+                text += " during the scans"
+                text += String(
+                    format: " (largest %.0f cm, %.1f°), so scans taken before"
+                        + " and after a correction are off by up to that much.",
+                    largestShiftCm, largestYawDeg)
+            }
+            text += text.isEmpty ? "" : " "
+            text += "Turn on Bundle Adjust COLMAP Model when processing: it"
+            text += " re-aligns the poses to the photos before training."
+        } else {
+            need = .steady
+            title = "Tracking steady"
+            text = "ARKit made no corrections between the first and the last"
+            text += " scan, so the poses can be trained as they are. Bundle"
+            text += " Adjust COLMAP Model in processing still sharpens them"
+            text += " a little."
+        }
+        if limited == 1 {
+            text += " Tracking was limited at 1 scan, so its pose may be"
+            text += " further off. Bundle adjustment refines it too, or"
+            text += " leave it out in Review Blurry Photos (All)."
+        } else if limited > 1 {
+            text += " Tracking was limited at \(limited) scans, so their"
+            text += " poses may be further off. Bundle adjustment refines"
+            text += " them too, or leave them out in Review Blurry Photos"
+            text += " (All)."
+        }
+        return PoseAdvice(need: need, title: title, text: text)
+    }
+}
+
+extension ARKitTrackingCheck.Result {
+    /// poseAdvice for this check; the largest correction by shift, as in
+    /// the summary.
+    var poseAdvice: ARKitTrackingCheck.PoseAdvice {
+        let top = corrections.max { $0.shiftCm < $1.shiftCm }
+        return ARKitTrackingCheck.poseAdvice(
+            corrections: corrections.count,
+            large: corrections.filter { $0.large }.count,
+            limited: limitedScans.count,
+            largestShiftCm: top?.shiftCm ?? 0,
+            largestYawDeg: abs(top?.yawDeg ?? 0))
+    }
+}
+
+// MARK: - Parallel work
+
+/// Runs export work for the indices 0..<count on up to `workers` threads at
+/// once (COLMAPExporter.workerCount). Each thread takes the next index when
+/// it has finished one, so the phone's faster cores do more of them.
+/// Returns when all are done.
+enum ExportWork {
+    static func run(count: Int, workers: Int, _ body: (Int) -> Void) {
+        guard count > 0 else { return }
+        let threads = min(max(workers, 1), count)
+        if threads == 1 {
+            for i in 0..<count {
+                autoreleasepool { body(i) }
+            }
+            return
+        }
+        let next = ExportWorkIndex(count: count)
+        DispatchQueue.concurrentPerform(iterations: threads) { _ in
+            while let i = next.take() {
+                autoreleasepool { body(i) }
+            }
+        }
+    }
+}
+
+/// The next index of an ExportWork run, handed out under a lock.
+final class ExportWorkIndex: @unchecked Sendable {
+    private let lock = NSLock()
+    private var next = 0
+    private let count: Int
+
+    init(count: Int) {
+        self.count = count
+    }
+
+    func take() -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard next < count else { return nil }
+        next += 1
+        return next - 1
+    }
+}
+
+/// Counts the finished items of an ExportWork run, for progress lines:
+/// finish() returns the count every `every` items and at the last one.
+final class ExportWorkCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = 0
+    private let total: Int
+    private let every: Int
+
+    init(total: Int, every: Int) {
+        self.total = total
+        self.every = max(1, every)
+    }
+
+    func finish() -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        done += 1
+        return done % every == 0 || done == total ? done : nil
+    }
+}
+
+/// The export's progress for the progress bar (0...1). Each step has a
+/// fixed share, set from rough timings of the steps: checking sharpness,
+/// the points (LiDAR, or SfM, which takes longer), the masks, and the
+/// images, which take most of the time; within the images every image
+/// adds its share of work (beginImages, addImageWork). Safe from several
+/// threads; reports at most every half percent.
+final class ExportProgressMeter: @unchecked Sendable {
+    enum Step: Int {
+        case sharpness
+        case points
+        case masks
+        case images
+    }
+
+    private let lock = NSLock()
+    private let weights: [Double]
+    private let report: ((Double) -> Void)?
+    private var lastReported: Double = -1
+    private var imageTotal: Double = 1
+    private var imageDone: Double = 0
+
+    init(sfm: Bool, report: ((Double) -> Void)?) {
+        weights = sfm ? [4, 24, 2, 70] : [4, 6, 2, 88]
+        self.report = report
+    }
+
+    /// `fraction` of `step` done (the steps before it count as done).
+    func set(_ step: Step, _ fraction: Double) {
+        var done = 0.0
+        for i in 0..<step.rawValue {
+            done += weights[i]
+        }
+        done += weights[step.rawValue] * min(1, max(0, fraction))
+        let total = weights.reduce(0, +)
+        let f = done / total
+        lock.lock()
+        let due = f >= lastReported + 0.005 || (f >= 1 && lastReported < 1)
+        if due {
+            lastReported = f
+        }
+        lock.unlock()
+        if due {
+            report?(f)
+        }
+    }
+
+    func beginImages(totalUnits: Double) {
+        lock.lock()
+        imageTotal = max(1, totalUnits)
+        imageDone = 0
+        lock.unlock()
+        set(.images, 0)
+    }
+
+    func addImageWork(_ units: Double) {
+        lock.lock()
+        imageDone += units
+        let f = imageDone / imageTotal
+        lock.unlock()
+        set(.images, f)
+    }
+}
+
 // MARK: - Export trace
 
 /// Progress lines of the current export, written to
@@ -3701,6 +4230,73 @@ enum ExportTrace {
         RigCalibratorBridge.stopCrashCapture()
         try? handle?.close()
         handle = nil
+    }
+
+    /// A session's finished COLMAP export: when it ended, and its settings
+    /// and points as the trace names them.
+    struct Finished {
+        let date: Date
+        /// E.g. "tiles 3072 px, 2,009,507 LiDAR points".
+        let details: String
+    }
+
+    /// The session's last export if it ended with the COLMAP model ready
+    /// and the model files are still there; nil otherwise (never
+    /// exported, failed, stopped, or the colmap folder removed).
+    static func finished(sessionDirectory: URL) -> Finished? {
+        let url = sessionDirectory.appendingPathComponent(fileName)
+        let sparse = sessionDirectory
+            .appendingPathComponent("colmap/sparse/0")
+        let fm = FileManager.default
+        for name in ["cameras.bin", "images.bin", "points3D.bin"] {
+            guard fm.fileExists(
+                atPath: sparse.appendingPathComponent(name).path)
+            else { return nil }
+        }
+        guard let text = try? String(contentsOf: url, encoding: .utf8)
+        else { return nil }
+        let lines = text.split(separator: "\n").map(String.init)
+        guard let last = lines.last,
+              last.contains(endMarker + "COLMAP model ready")
+        else { return nil }
+        let values = try? url.resourceValues(
+            forKeys: [.contentModificationDateKey])
+        let date = values?.contentModificationDate ?? Date()
+
+        var parts: [String] = []
+        if let mode = value(after: "export started: ", in: lines,
+                            upTo: ",")
+        {
+            parts.append(mode == "nativeFisheye" ? "fisheye" : "tiles")
+        }
+        if let tiles = value(after: "360 tiles: ", in: lines, upTo: ","),
+           parts.first == "tiles"
+        {
+            parts[0] = "tiles " + tiles
+        }
+        if let points = value(after: "points3D: ", in: lines, upTo: " (") {
+            // "2009507 LiDAR points" or "48211 SfM points from …".
+            let words = points.split(separator: " ")
+            if words.count >= 2, let n = Int(words[0]) {
+                parts.append(n.formatted() + " " + words[1] + " points")
+            }
+        }
+        return Finished(date: date, details: parts.joined(separator: ", "))
+    }
+
+    /// The text after the last line's `prefix`, up to `end` (or the line's
+    /// end), from the last line that has the prefix.
+    private static func value(
+        after prefix: String, in lines: [String], upTo end: String
+    ) -> String? {
+        guard let line = lines.last(where: { $0.contains(prefix) }),
+              let start = line.range(of: prefix)
+        else { return nil }
+        let rest = line[start.upperBound...]
+        if let stop = rest.range(of: end) {
+            return String(rest[..<stop.lowerBound])
+        }
+        return String(rest)
     }
 
     /// Lines of the session's trace when its export did not finish, i.e.

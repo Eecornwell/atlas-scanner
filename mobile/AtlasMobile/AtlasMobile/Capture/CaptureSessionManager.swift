@@ -459,6 +459,7 @@ final class CaptureSessionManager: ObservableObject {
         isSessionActive = true
         isReadyToCapture = true
         scanCount = 0
+        ScreenAwake.set(true, for: .capture)
         startDiskSpaceMonitor()
 
         setupDisconnectHandler()
@@ -1060,7 +1061,7 @@ final class CaptureSessionManager: ObservableObject {
         logMessage("STOP: task done")
     }
 
-    private static let buildTag = "12q"
+    private static let buildTag = "12x"
 
     func endSession() async {
         guard isSessionActive, !isEndingSession else { return }
@@ -1079,6 +1080,7 @@ final class CaptureSessionManager: ObservableObject {
             isEndingSession = false
             isSessionActive = false
             showExportSheet = keepSession
+            ScreenAwake.set(false, for: .capture)
         }
 
         teardownStage = "1-stopAuto"
@@ -1139,7 +1141,18 @@ final class CaptureSessionManager: ObservableObject {
         lidarFrameRecorder?.finish()
         if keepSession {
             if let coverage = coverageMap {
+                // Waits for the depth maps still queued, so the summary
+                // and the export screen's ceiling line see all of them.
+                let scans = mapScans.map(\.position)
+                let ceiling = await Task.detached(priority: .utility) {
+                    CeilingCoverage(
+                        coverage.finishedSnapshot(), scans: scans)?.summary
+                }.value
                 appendToCaptureLog(coverage.summary())
+                appendToCaptureLog(CeilingCoverage.logLine(ceiling))
+                if let dir {
+                    CeilingCoverage.save(ceiling, in: dir)
+                }
             }
             if let lidar = lidarFrameRecorder {
                 appendToCaptureLog(lidar.summary())
@@ -1241,6 +1254,17 @@ final class CaptureSessionManager: ObservableObject {
 
     // MARK: - Mini-map
 
+    /// The session's ceiling LiDAR now (CeilingCoverage), for the check
+    /// of the End button. Nil without a ceiling layer.
+    func ceilingSummary() async -> CeilingCoverage.Summary? {
+        guard isSessionActive, let coverage = coverageMap else { return nil }
+        let snapshot = coverage.snapshot()
+        let scans = mapScans.map(\.position)
+        return await Task.detached(priority: .userInitiated) {
+            CeilingCoverage(snapshot, scans: scans)?.summary
+        }.value
+    }
+
     /// What the mini-map draws now (MiniMapPanel and MiniMapSheet ask
     /// twice a second).
     func miniMapModel() -> MiniMapModel {
@@ -1265,7 +1289,8 @@ final class CaptureSessionManager: ObservableObject {
                 model.heading = simd_normalize(ahead)
             }
         }
-        model.coverage = miniMapCoverage.layer(of: coverageMap)
+        model.coverage = miniMapCoverage.layer(
+            of: coverageMap, scans: mapScans.map(\.position))
         if showPanoramaGuide {
             model.target = panoramaGuide?.snapshot().target?.center
         }
@@ -1561,5 +1586,29 @@ final class CaptureSessionManager: ObservableObject {
                 cgImage: cgImage, scale: 1.0, orientation: .right
             )
         }
+    }
+}
+
+/// Keeps the screen on (no auto-lock) while a session captures or an
+/// export runs. A locked phone stops the capture screen, and iOS suspends
+/// a locked app's export or ends it for its memory.
+@MainActor
+enum ScreenAwake {
+    enum Reason: Hashable {
+        case capture
+        case export
+        /// Share Session's zip.
+        case zip
+    }
+
+    private static var reasons: Set<Reason> = []
+
+    static func set(_ on: Bool, for reason: Reason) {
+        if on {
+            reasons.insert(reason)
+        } else {
+            reasons.remove(reason)
+        }
+        UIApplication.shared.isIdleTimerDisabled = !reasons.isEmpty
     }
 }

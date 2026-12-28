@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// The sessions on the phone, newest first, each with a thumbnail of one
-/// of its photos. Tap a session to see its point cloud and footprint.
+/// of its photos. Tap a session to see its summary, point cloud and
+/// footprint.
 /// Swipe left on a session, or touch and hold it, to name, export or
 /// delete it.
 struct SessionListView: View {
@@ -98,7 +99,7 @@ struct SessionListView: View {
         }
     }
 
-    /// Tapping a session opens its point cloud and footprint
+    /// Tapping a session opens its summary, point cloud and footprint
     /// (SessionViewerView); not the session being captured or one
     /// without scans.
     @ViewBuilder

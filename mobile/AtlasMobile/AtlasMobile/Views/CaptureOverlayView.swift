@@ -7,6 +7,10 @@ struct CaptureOverlayView: View {
     @State private var showCalibration = false
     @State private var showConnectionLog = false
     @State private var showMiniMapSheet = false
+    /// Set by End when part of the room has no ceiling LiDAR: the alert
+    /// asks before the session ends.
+    @State private var ceilingWarning: CeilingCoverage.Summary?
+    @State private var checkingEnd = false
     @ObservedObject private var livePreview = Insta360LivePreview.shared
 
     var body: some View {
@@ -321,9 +325,10 @@ struct CaptureOverlayView: View {
                         }
                     }
                     .frame(width: 80, alignment: .leading)
-                    .sheet(isPresented: $showMiniMapSheet) {
+                    // Full screen, so dragging moves the map rather than
+                    // the sheet.
+                    .fullScreenCover(isPresented: $showMiniMapSheet) {
                         MiniMapSheet(sessionManager: sessionManager)
-                            .presentationDetents([.medium, .large])
                     }
 
                     Spacer()
@@ -479,9 +484,9 @@ struct CaptureOverlayView: View {
                                 .clipShape(Circle())
                         }
 
-                        // End session
+                        // End session, after the ceiling check
                         Button {
-                            Task { await sessionManager.endSession() }
+                            Task { await endTapped() }
                         } label: {
                             Text("End")
                                 .font(.subheadline.weight(.semibold))
@@ -490,6 +495,7 @@ struct CaptureOverlayView: View {
                                 .background(.red.opacity(0.8))
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
+                        .disabled(checkingEnd)
                     }
                 }
                 .padding(.horizontal, 24)
@@ -534,6 +540,23 @@ struct CaptureOverlayView: View {
                 CalibrationView()
             }
         }
+        .alert(
+            "Ceiling missing",
+            isPresented: Binding(
+                get: { ceilingWarning != nil },
+                set: { if !$0 { ceilingWarning = nil } }),
+            presenting: ceilingWarning
+        ) { _ in
+            // The map in the corner: no sheet to present while the alert
+            // goes away.
+            Button("Show Map") { sessionManager.showMiniMap = true }
+            Button("End Session") {
+                Task { await sessionManager.endSession() }
+            }
+            Button("Keep Capturing", role: .cancel) {}
+        } message: { summary in
+            Text(CeilingCoverage.endWarning(summary))
+        }
         .onChange(of: sessionManager.captureFlash) { _, flashing in
             guard flashing else { return }
             withAnimation(.easeIn(duration: 0.05)) { showFlash = true }
@@ -541,6 +564,21 @@ struct CaptureOverlayView: View {
                 withAnimation(.easeOut(duration: 0.2)) { showFlash = false }
                 sessionManager.captureFlash = false
             }
+        }
+    }
+
+    /// End: ends the session, or first asks (ceilingWarning) when part of
+    /// the room has no ceiling LiDAR (CeilingCoverage.Summary.warns).
+    @MainActor
+    private func endTapped() async {
+        guard !checkingEnd else { return }
+        checkingEnd = true
+        let ceiling = await sessionManager.ceilingSummary()
+        checkingEnd = false
+        if let ceiling, ceiling.warns {
+            ceilingWarning = ceiling
+        } else {
+            await sessionManager.endSession()
         }
     }
 

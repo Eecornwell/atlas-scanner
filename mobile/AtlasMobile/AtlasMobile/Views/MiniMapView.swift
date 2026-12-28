@@ -39,11 +39,13 @@ struct MiniMapModel {
 
 /// The LiDAR coverage seen from above, for the mini-map: CoverageMap's 5 cm
 /// cells counted in 10 cm columns and drawn into an image, one pixel per
-/// column. A column is green when at least half of its cells have a sharp
-/// photo and yellow when most are LiDAR only (CoverageMap's colours). It is
-/// faint with few cells (floor or ceiling only) and bright with many
-/// (walls, furniture). The image is rebuilt on a background queue when the
-/// coverage changes, at most once a second.
+/// column. A column is green when at least half of its cells are in the
+/// export (CoverageMap's sharp cells) and yellow when most are LiDAR the
+/// export leaves out (CoverageMap's colours). It is faint with few cells
+/// (floor or ceiling only) and bright with many (walls, furniture). Room
+/// columns without ceiling LiDAR are red (CeilingCoverage). The image is
+/// rebuilt on a background queue when the coverage changes, at most once a
+/// second.
 final class MiniMapCoverage: @unchecked Sendable {
     struct Layer {
         let image: CGImage
@@ -51,6 +53,8 @@ final class MiniMapCoverage: @unchecked Sendable {
         let origin: SIMD2<Float>
         /// Width (x) and depth (z) in metres.
         let extent: SIMD2<Float>
+        /// Nil when the session has no ceiling layer (CeilingCoverage).
+        let ceiling: CeilingCoverage.Summary?
     }
 
     /// Column size in metres; larger when the session is over 100 m
@@ -63,6 +67,10 @@ final class MiniMapCoverage: @unchecked Sendable {
     static let faintCells: Float = 8
     static let brightCells: Float = 32
     static let minInterval: TimeInterval = 1.0
+    /// Room columns without ceiling LiDAR, drawn over the coverage
+    /// (MiniMapStyle.noCeiling).
+    static let noCeilingColor = SIMD3<Float>(0.95, 0.22, 0.20)
+    static let noCeilingAlpha: Float = 0.8
 
     private let queue = DispatchQueue(
         label: "atlas.minimap", qos: .utility)
@@ -75,8 +83,10 @@ final class MiniMapCoverage: @unchecked Sendable {
     private var lastStart = -TimeInterval.infinity
 
     /// The latest image of `coverage`. Starts a rebuild if the map has
-    /// changed since.
-    func layer(of coverage: CoverageMap?) -> Layer? {
+    /// changed since. `scans` (x, z) choose the room of the ceiling layer.
+    func layer(
+        of coverage: CoverageMap?, scans: [SIMD2<Float>] = []
+    ) -> Layer? {
         guard let coverage else { return nil }
         let snapshot = coverage.snapshot()
         let now = ProcessInfo.processInfo.systemUptime
@@ -88,7 +98,7 @@ final class MiniMapCoverage: @unchecked Sendable {
             building = true
             lastStart = now
             queue.async { [self] in
-                let layer = Self.render(snapshot)
+                let layer = Self.render(snapshot, scans: scans)
                 lock.lock()
                 latest = layer
                 builtVersion = snapshot.version
@@ -100,17 +110,20 @@ final class MiniMapCoverage: @unchecked Sendable {
     }
 
     /// The image of a map's cells (also for a saved session's map,
-    /// SessionPreview).
-    static func render(_ s: CoverageMap.Snapshot) -> Layer? {
+    /// SessionPreview), with its ceiling layer for the room of `scans`.
+    static func render(
+        _ s: CoverageMap.Snapshot, scans: [SIMD2<Float>] = []
+    ) -> Layer? {
         let n = s.count
         guard n > 0, s.positions.count >= 12 * n, s.colors.count >= 12 * n
         else { return nil }
+        let ceiling = CeilingCoverage(s, scans: scans)
         return s.positions.withUnsafeBytes { rawPositions in
             s.colors.withUnsafeBytes { rawColors in
                 render(
                     positions: rawPositions.bindMemory(to: Float.self),
                     colors: rawColors.bindMemory(to: Float.self),
-                    count: n)
+                    count: n, ceiling: ceiling)
             }
         }
     }
@@ -118,7 +131,8 @@ final class MiniMapCoverage: @unchecked Sendable {
     private static func render(
         positions p: UnsafeBufferPointer<Float>,
         colors c: UnsafeBufferPointer<Float>,
-        count n: Int
+        count n: Int,
+        ceiling: CeilingCoverage?
     ) -> Layer? {
         var lo = SIMD2<Float>(repeating: .greatestFiniteMagnitude)
         var hi = -lo
@@ -159,6 +173,26 @@ final class MiniMapCoverage: @unchecked Sendable {
             pixels[4 * k + 2] = UInt8(color.z * alpha * 255)
             pixels[4 * k + 3] = UInt8(alpha * 255)
         }
+        if let ceiling {
+            // Premultiplied: the red at noCeilingAlpha over the coverage.
+            let a = noCeilingAlpha
+            let red = noCeilingColor * (a * 255)
+            func over(_ top: Float, _ below: UInt8) -> UInt8 {
+                UInt8(min(255, (top + Float(below) * (1 - a)).rounded()))
+            }
+            for row in 0..<h {
+                let z = lo.y + (Float(row) + 0.5) * size
+                for col in 0..<w {
+                    let x = lo.x + (Float(col) + 0.5) * size
+                    guard ceiling.isMissing(x: x, z: z) else { continue }
+                    let k = 4 * (row * w + col)
+                    pixels[k] = over(red.x, pixels[k])
+                    pixels[k + 1] = over(red.y, pixels[k + 1])
+                    pixels[k + 2] = over(red.z, pixels[k + 2])
+                    pixels[k + 3] = over(a * 255, pixels[k + 3])
+                }
+            }
+        }
         guard let provider = CGDataProvider(data: Data(pixels) as CFData),
               let image = CGImage(
                   width: w, height: h, bitsPerComponent: 8,
@@ -171,12 +205,14 @@ final class MiniMapCoverage: @unchecked Sendable {
         else { return nil }
         return Layer(
             image: image, origin: lo,
-            extent: SIMD2(Float(w), Float(h)) * size)
+            extent: SIMD2(Float(w), Float(h)) * size,
+            ceiling: ceiling?.summary)
     }
 }
 
 /// The mini-map in the lower left corner of the capture screen. Tapping it
-/// opens MiniMapSheet (CaptureOverlayView).
+/// opens MiniMapSheet full screen (CaptureOverlayView); the corner icon
+/// says so.
 struct MiniMapPanel: View {
     let sessionManager: CaptureSessionManager
 
@@ -189,30 +225,49 @@ struct MiniMapPanel: View {
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .stroke(Color.white.opacity(0.5), lineWidth: 1))
+        .overlay(alignment: .topTrailing) {
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(.white.opacity(0.85))
+                .padding(6)
+        }
         .contentShape(RoundedRectangle(cornerRadius: 10))
     }
 }
 
-/// The mini-map at full size, with its legend.
+/// The mini-map full screen, with its legend: pinch to zoom, drag to move,
+/// double-tap to fit (FootprintView, as in the session viewer). The zoom
+/// stays while the map updates.
 struct MiniMapSheet: View {
     let sessionManager: CaptureSessionManager
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
+            VStack(spacing: 10) {
                 TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-                    MiniMapCanvas(
-                        model: sessionManager.miniMapModel(),
-                        showScale: true)
+                    let model = sessionManager.miniMapModel()
+                    VStack(spacing: 8) {
+                        FootprintView(model: model)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.black)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        if let ceiling = model.coverage?.ceiling {
+                            Text(ceiling.sentence)
+                                .font(.caption)
+                                .foregroundColor(ceiling.warns
+                                    ? Color.orange : Color.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                 }
-                .aspectRatio(1, contentMode: .fit)
-                .background(Color.black)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                Text("Pinch to zoom, drag to move, double-tap to fit.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 MiniMapLegend()
             }
             .padding()
-            .frame(maxHeight: .infinity, alignment: .top)
             .navigationTitle("Map")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -346,8 +401,11 @@ struct MiniMapLegend: View {
         VStack(alignment: .leading, spacing: 8) {
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                 GridRow {
-                    entry(MiniMapStyle.sharp, "LiDAR, sharp photo")
-                    entry(MiniMapStyle.lidarOnly, "LiDAR only")
+                    entry(MiniMapStyle.sharp, "LiDAR in the export")
+                    entry(MiniMapStyle.lidarOnly, "LiDAR, not in the export")
+                }
+                GridRow {
+                    entry(MiniMapStyle.noCeiling, "No ceiling LiDAR")
                 }
                 if live {
                     GridRow {
@@ -374,7 +432,9 @@ struct MiniMapLegend: View {
                 }
             }
             Text("Bright: walls and furniture. Faint: floor or ceiling"
-                + " only. The export leaves out moved 360 shots.")
+                + " only. Red: room with no ceiling LiDAR above it; capture"
+                + " it with the phone tilted about 45° up. The export"
+                + " leaves out moved 360 shots.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -397,6 +457,8 @@ private enum MiniMapStyle {
     /// CoverageMap.sharpColor and lidarOnlyColor.
     static let sharp = Color(red: 0.20, green: 0.78, blue: 0.35)
     static let lidarOnly = Color(red: 1.00, green: 0.80, blue: 0.00)
+    /// MiniMapCoverage.noCeilingColor.
+    static let noCeiling = Color(red: 0.95, green: 0.22, blue: 0.20)
     static let phone = Color.blue
     /// ARCameraView's colour of the guide's target.
     static let target = Color(red: 0.0, green: 0.85, blue: 1.0)
