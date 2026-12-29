@@ -22,6 +22,7 @@ import torch
 import matplotlib
 from models.matching import Matching
 from models.utils import frame2tensor
+from scipy.spatial.transform import Rotation
 
 
 def ray_to_erp(rays, W, H):
@@ -199,9 +200,6 @@ def main():
         import glob as _glob
         import os as _os
         _src_root = _P.home() / 'atlas_ws/src/atlas-scanner/src'
-        _x5_path = _src_root / 'config' / 'calibrations' / 'x5' / 'fusion_calibration.yaml'
-        _x5_yaw = _yaml.safe_load(_x5_path.read_text())['yaw_offset'] if _x5_path.exists() else 0.0
-
         _calib_path = None
 
         # Priority 0: explicit seed file (won't be overwritten by calibration)
@@ -271,11 +269,18 @@ def main():
 
         if _calib_path and _calib_path.exists():
             _calib = _yaml.safe_load(_calib_path.read_text())
-            seed_yaw_deg = float(np.degrees(_calib['yaw_offset'] - _x5_yaw))
-            # OAK-1: yaw offset is irrelevant since we match full image directly
+            # Compute the ERP longitude where lidar +X (forward) lands after
+            # T_camera_lidar projection. This is the correct crop bias regardless
+            # of camera pitch or mounting orientation.
+            _Rm = Rotation.from_euler('xyz', [
+                _calib['roll_offset'], _calib['pitch_offset'], _calib['yaw_offset']
+            ]).as_matrix()
+            _p_cam = _Rm @ np.array([1.0, 0.0, 0.0])
+            _lon = np.arctan2(_p_cam[0], _p_cam[2])
+            seed_yaw_deg = float(np.degrees(_lon))
             if is_oak1_session:
                 seed_yaw_deg = 0.0
-            print(f'Seed yaw offset: {seed_yaw_deg:.1f}° — biasing crop directions')
+            print(f'Seed yaw offset: {seed_yaw_deg:.1f}\u00b0 \u2014 biasing crop directions')
     except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as e:
         print(f'Could not read seed yaw: {e}')
 

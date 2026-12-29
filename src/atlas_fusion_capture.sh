@@ -88,7 +88,8 @@ if [ -f "$_hw_yaml" ]; then
     _HW_DISPLAY=$(HW_YAML="$_hw_yaml" CAMERA_HW="$CAMERA_HW" python3 -c "import yaml,os; d=yaml.safe_load(open(os.environ['HW_YAML'])); print(d.get('display_name',os.environ['CAMERA_HW']))")
     INSTA360_PHOTO_SIZE=$(HW_YAML="$_hw_yaml" python3 -c "import yaml,os; d=yaml.safe_load(open(os.environ['HW_YAML'])); v=d.get('photo_size_enum'); print(v if v is not None else '')")
     INSTA360_WB=$(HW_YAML="$_hw_yaml" python3 -c "import yaml,os; d=yaml.safe_load(open(os.environ['HW_YAML'])); v=d.get('white_balance'); print(v if v is not None else '')")
-    INSTA360_EXPOSURE_MODE=$(HW_YAML="$_hw_yaml" python3 -c "import yaml,os; d=yaml.safe_load(open(os.environ['HW_YAML'])); v=d.get('exposure_mode'); print(v if v is not None else '')")else
+    INSTA360_EXPOSURE_MODE=$(HW_YAML="$_hw_yaml" python3 -c "import yaml,os; d=yaml.safe_load(open(os.environ['HW_YAML'])); v=d.get('exposure_mode'); print(v if v is not None else '')")
+else
     echo "⚠ No camera model config at $_hw_yaml — using defaults"
     INSTA360_ERP_WIDTH=5760
     INSTA360_ERP_HEIGHT=2880

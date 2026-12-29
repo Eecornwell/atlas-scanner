@@ -24,13 +24,13 @@ cameras:
     mask_calibration: x3/lidar_mask_dual_x3_calib_right.png
     calibration: calibrations/x3/right/fusion_calibration.yaml
     mounting_orientation:
-    - 177.425
-    - 3
-    - -136
+    - 187.0
+    - 6.0
+    - -142.0
     seed_position:
-    - -4.47
-    - -7.94
-    - 3.95
+    - 0.75
+    - -7.4
+    - -1.25
   cam_2:
     serial: XXXXXXXXXXXXXX
     camera_hw: onex2

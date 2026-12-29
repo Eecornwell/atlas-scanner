@@ -31,7 +31,7 @@ _SRC = Path(__file__).resolve().parent.parent
 _CALIB_DIR = _SRC / 'config' / 'calibrations'
 INCHES = 0.0254
 
-R_HALF, R_SCALE_C, R_SCALE_F = 360, 0.1, 0.01   # coarse/fine deg per tick (offsets)
+R_HALF, R_SCALE_C, R_SCALE_F = 1800, 0.1, 0.01  # coarse/fine deg per tick; ±180 deg range
 T_HALF, T_SCALE_C, T_SCALE_F = 480, 0.05, 0.005  # coarse/fine inches per tick (offsets)
 
 
@@ -206,18 +206,22 @@ def main():
 
     fine = [False]
 
-    def _make_sliders(r_scale, t_scale):
-        # Sliders represent OFFSETS (delta) from the loaded calibration value.
-        # Starting at R_HALF/T_HALF = zero offset, so saving without moving
-        # preserves the loaded value exactly (no rounding).
-        cv2.createTrackbar('Roll  deg', WIN,  R_HALF, R_HALF*2, lambda x:None)
-        cv2.createTrackbar('Pitch deg', WIN,  R_HALF, R_HALF*2, lambda x:None)
-        cv2.createTrackbar('Yaw   deg', WIN,  R_HALF, R_HALF*2, lambda x:None)
-        cv2.createTrackbar('Fwd   in ', WIN,  T_HALF, T_HALF*2, lambda x:None)
-        cv2.createTrackbar('Left  in ', WIN,  T_HALF, T_HALF*2, lambda x:None)
-        cv2.createTrackbar('Up    in ', WIN,  T_HALF, T_HALF*2, lambda x:None)
+    init_roll  = np.degrees(calib['roll_offset'])
+    init_pitch = np.degrees(calib['pitch_offset'])
+    init_yaw   = np.degrees(calib['yaw_offset'])
+    init_fwd   = p0[0] / INCHES
+    init_left  = p0[1] / INCHES
+    init_up    = p0[2] / INCHES
 
-    _make_sliders(R_SCALE_C, T_SCALE_C)
+    def _make_sliders(r_scale, t_scale, roll, pitch, yaw, fwd, left, up):
+        cv2.createTrackbar('Roll  deg', WIN, _sp(roll,  R_HALF, r_scale), R_HALF*2, lambda x:None)
+        cv2.createTrackbar('Pitch deg', WIN, _sp(pitch, R_HALF, r_scale), R_HALF*2, lambda x:None)
+        cv2.createTrackbar('Yaw   deg', WIN, _sp(yaw,   R_HALF, r_scale), R_HALF*2, lambda x:None)
+        cv2.createTrackbar('Fwd   in ', WIN, _sp(fwd,   T_HALF, t_scale), T_HALF*2, lambda x:None)
+        cv2.createTrackbar('Left  in ', WIN, _sp(left,  T_HALF, t_scale), T_HALF*2, lambda x:None)
+        cv2.createTrackbar('Up    in ', WIN, _sp(up,    T_HALF, t_scale), T_HALF*2, lambda x:None)
+
+    _make_sliders(R_SCALE_C, T_SCALE_C, init_roll, init_pitch, init_yaw, init_fwd, init_left, init_up)
 
     saved = False
     last_vals = [None]
@@ -234,21 +238,13 @@ def main():
         r_scale = R_SCALE_F if fine[0] else R_SCALE_C
         t_scale = T_SCALE_F if fine[0] else T_SCALE_C
 
-        # Sliders are offsets (delta) from the loaded calibration value
-        d_roll  = _sv(cv2.getTrackbarPos('Roll  deg', WIN), R_HALF, r_scale)
-        d_pitch = _sv(cv2.getTrackbarPos('Pitch deg', WIN), R_HALF, r_scale)
-        d_yaw   = _sv(cv2.getTrackbarPos('Yaw   deg', WIN), R_HALF, r_scale)
-        d_fwd   = _sv(cv2.getTrackbarPos('Fwd   in ', WIN), T_HALF, t_scale)
-        d_left  = _sv(cv2.getTrackbarPos('Left  in ', WIN), T_HALF, t_scale)
-        d_up    = _sv(cv2.getTrackbarPos('Up    in ', WIN), T_HALF, t_scale)
-
-        # Apply deltas to loaded values
-        roll  = np.degrees(calib['roll_offset'])  + d_roll
-        pitch = np.degrees(calib['pitch_offset']) + d_pitch
-        yaw   = np.degrees(calib['yaw_offset'])   + d_yaw
-        fwd   = p0[0]/INCHES + d_fwd
-        left  = p0[1]/INCHES + d_left
-        up    = p0[2]/INCHES + d_up
+        # Sliders are absolute values
+        roll  = _sv(cv2.getTrackbarPos('Roll  deg', WIN), R_HALF, r_scale)
+        pitch = _sv(cv2.getTrackbarPos('Pitch deg', WIN), R_HALF, r_scale)
+        yaw   = _sv(cv2.getTrackbarPos('Yaw   deg', WIN), R_HALF, r_scale)
+        fwd   = _sv(cv2.getTrackbarPos('Fwd   in ', WIN), T_HALF, t_scale)
+        left  = _sv(cv2.getTrackbarPos('Left  in ', WIN), T_HALF, t_scale)
+        up    = _sv(cv2.getTrackbarPos('Up    in ', WIN), T_HALF, t_scale)
 
         Rm = R.from_euler('xyz', np.radians([roll, pitch, yaw])).as_matrix()
         pos = np.array([fwd, left, up]) * INCHES
@@ -261,10 +257,7 @@ def main():
         mode_str = 'FINE (0.01deg/0.005in)' if fine[0] else 'COARSE (0.1deg/0.05in)'
         _put(frame, f'Roll={roll:+.2f}  Pitch={pitch:+.2f}  Yaw={yaw:+.2f} deg  [{mode_str}]',
              (10, 28), 0.6, (220, 220, 50))
-        _put(frame, f'Fwd={fwd:+.3f}"  Left={left:+.3f}"  Up={up:+.3f}"  '
-             f'(delta: R={d_roll:+.2f} P={d_pitch:+.2f} Y={d_yaw:+.2f}deg  '
-             f'F={d_fwd:+.3f} L={d_left:+.3f} U={d_up:+.3f}")  '
-             f'Pts: {len(u)}',
+        _put(frame, f'Fwd={fwd:+.3f}"  Left={left:+.3f}"  Up={up:+.3f}"  Pts: {len(u)}',
              (10, 58), 0.5, (220, 220, 50))
         _put(frame, 'S=Save  Q=Quit  F=Fine/Coarse  |  dots: blue=far  red=close',
              (10, disp_h - 12), 0.5, (180, 180, 180))
@@ -275,18 +268,11 @@ def main():
         if key in (ord('q'), 27):
             break
         elif key == ord('f'):
-            # Toggle fine/coarse — preserve current deltas in new scale
+            # Toggle fine/coarse — preserve current absolute values in new scale
             fine[0] = not fine[0]
             new_r = R_SCALE_F if fine[0] else R_SCALE_C
             new_t = T_SCALE_F if fine[0] else T_SCALE_C
-            _make_sliders(new_r, new_t)
-            # Restore deltas in new scale
-            cv2.setTrackbarPos('Roll  deg', WIN, _sp(d_roll,  R_HALF, new_r))
-            cv2.setTrackbarPos('Pitch deg', WIN, _sp(d_pitch, R_HALF, new_r))
-            cv2.setTrackbarPos('Yaw   deg', WIN, _sp(d_yaw,   R_HALF, new_r))
-            cv2.setTrackbarPos('Fwd   in ', WIN, _sp(d_fwd,   T_HALF, new_t))
-            cv2.setTrackbarPos('Left  in ', WIN, _sp(d_left,  T_HALF, new_t))
-            cv2.setTrackbarPos('Up    in ', WIN, _sp(d_up,    T_HALF, new_t))
+            _make_sliders(new_r, new_t, roll, pitch, yaw, fwd, left, up)
             print(f'  Switched to {"FINE" if fine[0] else "COARSE"} mode')
         elif key == ord('s'):
             c = {'roll_offset':  float(np.radians(roll)),
