@@ -9,7 +9,7 @@ odom_topic: /rko_lio/odometry
 map_topic: /rko_lio/local_map
 
 publish_local_map: false
-publish_deskewed_scan: false
+publish_deskewed_scan: true  # required by rko_slam for loop closure input
 invert_odom_tf: false
 
 deskew: true

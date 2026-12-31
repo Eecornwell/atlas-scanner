@@ -113,6 +113,7 @@ def _cmd_warmup(width: int, height: int, out_yaml: str):
             "cx": float(M[0][2]), "cy": float(M[1][2]),
             "distortion_model": "rational_polynomial",
             "D": [float(d) for d in D],
+            "usb_speed": spd.name,
         }
         print(f"✓ Intrinsics: fx={info['fx']:.1f} fy={info['fy']:.1f} "
               f"cx={info['cx']:.1f} cy={info['cy']:.1f}", flush=True)
@@ -348,6 +349,14 @@ def main():
     # USB reset after warmup so device is in UNBOOTED state for the persistent pipeline
     _usb_reset_oak1()
 
+    # Check USB speed written by warmup — refuse USB2 (HIGH) which causes
+    # XLink instability mid-session leading to stale timestamps and split maps.
+    if info.get('usb_speed') == 'HIGH':
+        print('\u2717 OAK-1 connected via USB2 (HIGH speed) \u2014 USB3 required for session stability.', flush=True)
+        print('  Reconnect the OAK-1 to a USB3 port (blue connector) and restart.', flush=True)
+        print('  Exiting so the session can continue without OAK-1.', flush=True)
+        sys.exit(1)
+
     # ── Start persistent pipeline — stays open for the whole session ──────────
     # This eliminates the per-capture subprocess overhead (~8-17s) and allows
     # capturing every X5 shot at 5s intervals.
@@ -554,7 +563,8 @@ def main():
                         print("⚠ Discarded stale trigger after reconnect", flush=True)
                         time.sleep(0.1)  # brief pause in case main_multi writes another
                 except (RuntimeError, OSError) as _e2:
-                    print(f"✗ Reconnect failed: {_e2}", flush=True)
+                    print(f"✗ Reconnect failed: {_e2} — exiting", flush=True)
+                    os._exit(1)
 
             if frame is not None:
                 raw_mean = frame.mean()
@@ -606,7 +616,8 @@ def main():
                         stream_q.tryGet()
                         time.sleep(0.05)
                 except (RuntimeError, OSError) as _e2:
-                    print(f"✗ Reconnect failed: {_e2}", flush=True)
+                    print(f"✗ Reconnect failed: {_e2} — exiting", flush=True)
+                    os._exit(1)
 
         time.sleep(0.05)
 

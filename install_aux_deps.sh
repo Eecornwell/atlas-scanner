@@ -41,6 +41,45 @@ fi
 cd ~/atlas_ws/src/rko_lio
 git reset --hard '500d61627a72e6a40fd18574a6d45fe836afc623'
 
+# ── rko_slam: loop closure on top of rko_lio ────────────────────────────────
+# Requires GCC 12 (C++20 atomic shared_ptr) and two dependencies not in Ubuntu 22.04:
+#   nanoflann 1.5.1 and yaml-cpp 0.8 (built into atlas_ws/install/)
+echo "Installing GCC 12 for rko_slam (C++20 support)..."
+sudo apt-get install -y gcc-12 g++-12
+
+# Build nanoflann 1.5.1
+if [ ! -f "$HOME/atlas_ws/install/nanoflann/share/nanoflann/cmake/nanoflannConfig.cmake" ]; then
+  echo "Building nanoflann 1.5.1..."
+  cd /tmp
+  git clone --depth 1 --branch v1.5.1 https://github.com/jlblancoc/nanoflann.git nanoflann_build
+  cd nanoflann_build && mkdir build && cd build
+  cmake .. -DCMAKE_INSTALL_PREFIX="$HOME/atlas_ws/install/nanoflann" \
+           -DNANOFLANN_BUILD_EXAMPLES=OFF -DNANOFLANN_BUILD_TESTS=OFF \
+           -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+  cmake --install .
+  rm -rf /tmp/nanoflann_build
+fi
+
+# Build yaml-cpp 0.8
+if [ ! -f "$HOME/atlas_ws/install/yaml-cpp-0.8/lib/cmake/yaml-cpp/yaml-cpp-config.cmake" ]; then
+  echo "Building yaml-cpp 0.8.0..."
+  cd /tmp
+  git clone --depth 1 --branch 0.8.0 https://github.com/jbeder/yaml-cpp.git yaml_cpp_build
+  cd yaml_cpp_build && mkdir build && cd build
+  cmake .. -DCMAKE_INSTALL_PREFIX="$HOME/atlas_ws/install/yaml-cpp-0.8" \
+           -DYAML_BUILD_SHARED_LIBS=ON -DYAML_CPP_BUILD_TESTS=OFF \
+           -DYAML_CPP_BUILD_TOOLS=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+  cmake --install .
+  rm -rf /tmp/yaml_cpp_build
+fi
+
+# Clone rko_slam
+cd ~/atlas_ws/src
+if [ ! -d "rko_slam" ]; then
+  git clone https://github.com/PRBonn/rko_slam.git
+fi
+# ── End rko_slam dependencies ────────────────────────────────────────────────
+
 # Clone Direct Visual Lidar Calibration ROS package
 cd ~/atlas_ws/src
 if [ ! -d "direct_visual_lidar_calibration" ]; then
@@ -146,11 +185,23 @@ else
   echo "    2. Run: cd ~/atlas_ws/src/atlas-scanner/src/capture/sdk && bash build.sh"
 fi
 
-# Final build of all ROS packages
+# Final build of all ROS packages (excluding rko_slam which needs a separate build)
 cd ~/atlas_ws
 source /opt/ros/humble/setup.bash
 export ROS_VERSION=2
-colcon build --symlink-install
+colcon build --symlink-install --packages-ignore rko_slam \
+    --cmake-args \
+        "-DCMAKE_PREFIX_PATH=$HOME/atlas_ws/install/nanoflann;$HOME/atlas_ws/install/yaml-cpp-0.8;/opt/ros/humble" \
+        "-DCMAKE_C_COMPILER=gcc-12" \
+        "-DCMAKE_CXX_COMPILER=g++-12"
+
+# Build rko_slam separately without --symlink-install so ament generates
+# the local_setup.bash and other setup files correctly
+colcon build --packages-select rko_slam \
+    --cmake-args \
+        "-DCMAKE_PREFIX_PATH=$HOME/atlas_ws/install/nanoflann;$HOME/atlas_ws/install/yaml-cpp-0.8;/opt/ros/humble" \
+        "-DCMAKE_C_COMPILER=gcc-12" \
+        "-DCMAKE_CXX_COMPILER=g++-12"
 source install/setup.bash
 
 # Replace {/home/orion/} with your home path

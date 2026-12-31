@@ -307,6 +307,29 @@ git clone https://github.com/PRBonn/rko_lio.git &&
 cd ~/atlas_ws/src/rko_lio &&
 git reset --hard '2363d1f55d3a7db4ff1a1266e35ad84e81069728'
 
+# Install GCC 12 (required by rko_slam for C++20 atomic shared_ptr support)
+sudo apt-get install -y gcc-12 g++-12
+
+# Build nanoflann 1.5.1 (required by rko_slam, not in Ubuntu 22.04 repos)
+cd /tmp && git clone --depth 1 --branch v1.5.1 https://github.com/jlblancoc/nanoflann.git nanoflann_build
+cd nanoflann_build && mkdir build && cd build
+cmake .. -DCMAKE_INSTALL_PREFIX=~/atlas_ws/install/nanoflann \
+         -DNANOFLANN_BUILD_EXAMPLES=OFF -DNANOFLANN_BUILD_TESTS=OFF \
+         -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+cmake --install . && rm -rf /tmp/nanoflann_build
+
+# Build yaml-cpp 0.8 (required by rko_slam, Ubuntu 22.04 ships 0.7)
+cd /tmp && git clone --depth 1 --branch 0.8.0 https://github.com/jbeder/yaml-cpp.git yaml_cpp_build
+cd yaml_cpp_build && mkdir build && cd build
+cmake .. -DCMAKE_INSTALL_PREFIX=~/atlas_ws/install/yaml-cpp-0.8 \
+         -DYAML_BUILD_SHARED_LIBS=ON -DYAML_CPP_BUILD_TESTS=OFF \
+         -DYAML_CPP_BUILD_TOOLS=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+cmake --install . && rm -rf /tmp/yaml_cpp_build
+
+# Clone rko_slam (loop closure on top of rko_lio)
+cd ~/atlas_ws/src &&
+git clone https://github.com/PRBonn/rko_slam.git
+
 # Clone Direct Visual Lidar Calibration ROS package
 cd ~/atlas_ws/src &&
 git clone https://github.com/koide3/direct_visual_lidar_calibration.git --recursive &&
@@ -472,7 +495,11 @@ PYEOF
 # Final build of all ROS packages
 cd ~/atlas_ws &&
 source /opt/ros/humble/setup.bash &&
-colcon build --symlink-install &&
+colcon build --symlink-install \
+    --cmake-args \
+        "-DCMAKE_PREFIX_PATH=$HOME/atlas_ws/install/nanoflann;$HOME/atlas_ws/install/yaml-cpp-0.8;/opt/ros/humble" \
+        "-DCMAKE_C_COMPILER=gcc-12" \
+        "-DCMAKE_CXX_COMPILER=g++-12" &&
 source install/setup.bash
 
 # Replace {/home/orion/} with your home path

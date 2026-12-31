@@ -11,7 +11,7 @@ map_topic: /rko_lio/local_map
 # Reduced frequency to prevent overload
 # Note: rko_lio publishes odom once per LiDAR frame (publish_freq is not a node parameter)
 publish_local_map: false
-publish_deskewed_scan: false
+publish_deskewed_scan: true  # required by rko_slam for loop closure input
 invert_odom_tf: false
 
 # Forum settings + robustness tweaks

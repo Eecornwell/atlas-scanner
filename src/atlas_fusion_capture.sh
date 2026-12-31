@@ -345,6 +345,7 @@ cleanup() {
     fi
     _pkill "livox_ros_driver2"
     _pkill "rko_lio"
+    _pkill "rko_slam"
     _pkill "static_transform_publisher"
     _pkill "ros2 bag record"
     _pkill "topic_tools"
@@ -890,6 +891,7 @@ sleep 1
 pgrep -f "atlas_fusion_capture.sh" | grep -v "^$$" | grep -v "^$BASHPID" | xargs -r kill -KILL 2>/dev/null || true
 _pkill "livox_ros_driver2" & _kpids=($!)
 _pkill "rko_lio" & _kpids+=($!)
+_pkill "rko_slam" & _kpids+=($!)
 _pkill "insta360_capture" & _kpids+=($!)
 _pkill "static_transform_publisher" & _kpids+=($!)
 _pkill "ros2 bag record" & _kpids+=($!)
@@ -1188,6 +1190,41 @@ if [ "$IMU_AVAILABLE" = "true" ]; then
     if grep -q "RKO LIO Node is up" /tmp/rko_lio.log 2>/dev/null; then
         echo "✓ RKO-LIO ready with $IMU_SOURCE IMU"
         LIO_ENABLED="true"
+
+        # ─── rko_slam: loop closure on top of rko_lio ──────────────────────
+        # slam.launch.py runs alongside existing odometry — it subscribes to
+        # rko_lio's deskewed scan and publishes map->odom TF for loop closure.
+        _RKO_SLAM_BIN="$ROS_WS_DIR/install/rko_slam/lib/rko_slam/online_node"
+        _RKO_SLAM_CONFIG="$ROS_WS_DIR/src/atlas-scanner/src/config/rko_slam_config.yaml"
+        if [ -f "$_RKO_SLAM_BIN" ] && [ -f "$_RKO_SLAM_CONFIG" ]; then
+            > /tmp/rko_slam.log
+            ros2 launch rko_slam slam.launch.py \
+                config_file:="$_RKO_SLAM_CONFIG" \
+                lidar_topic:=/rko_lio/deskewed_scan \
+                imu_topic:=/livox/imu \
+                base_frame:=base_link \
+                odom_frame:=odom \
+                deskew:=false \
+                rviz:=false > /tmp/rko_slam.log 2>&1 &
+            RKO_SLAM_PID=$!
+            PIDS+=($RKO_SLAM_PID)
+            # Wait up to 10s for rko_slam to start
+            _slam_wait=0
+            while [ $_slam_wait -lt 10 ]; do
+                grep -q "rko_slam" /tmp/rko_slam.log 2>/dev/null && break
+                kill -0 $RKO_SLAM_PID 2>/dev/null || break
+                sleep 1; _slam_wait=$((_slam_wait + 1))
+            done
+            if kill -0 $RKO_SLAM_PID 2>/dev/null; then
+                echo "✓ rko_slam loop closure running"
+            else
+                echo "⚠ rko_slam failed to start — continuing without loop closure"
+            fi
+        else
+            echo "⚠ rko_slam not built — run install/install_rko_slam.sh to enable loop closure"
+        fi
+        # ──────────────────────────────────────────────────────────────────
+
         if [ -n "${DISPLAY:-}" ]; then
             env -u QT_QPA_PLATFORM QT_QPA_PLATFORM=xcb rviz2 -d "$ROS_WS_DIR/src/atlas-scanner/src/config/atlas_display.rviz" \
                 -stylesheet "$ROS_WS_DIR/src/atlas-scanner/src/config/rviz_kiosk.qss" > /tmp/rviz.log 2>&1 &
@@ -1445,15 +1482,21 @@ print('3')
         while [ $_oak1_wait -lt 300 ]; do
             [ -f "$SCAN_DIR/.oak1_ready" ] && break
             if ! kill -0 $OAK1_SECONDARY_PID 2>/dev/null; then
+                # Check if it exited due to USB2 — non-fatal, continue without OAK-1
+                if grep -q "USB2 (HIGH speed)" "$SCAN_DIR/oak1_secondary.log" 2>/dev/null; then
+                    echo "⚠ OAK-1 on USB2 — continuing session without OAK-1 (plug into a USB3 port)"
+                    OAK1_SECONDARY_PID=""
+                    break
+                fi
                 echo "✗ oak1_capture.py exited early — check oak1_secondary.log"; exit 1
             fi
             sleep 0.2; _oak1_wait=$((_oak1_wait + 1))
             [ $((_oak1_wait % 10)) -eq 0 ] && echo "  Waiting for OAK-1... $((_oak1_wait / 5))s"
         done
-        if [ ! -f "$SCAN_DIR/.oak1_ready" ]; then
+        if [ -n "$OAK1_SECONDARY_PID" ] && [ ! -f "$SCAN_DIR/.oak1_ready" ]; then
             echo "✗ OAK-1 secondary timed out waiting for ready"; exit 1
         fi
-        echo "✓ Secondary OAK-1 ready"
+        [ -n "$OAK1_SECONDARY_PID" ] && echo "✓ Secondary OAK-1 ready"
     fi
 fi
 

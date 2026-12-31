@@ -15,6 +15,11 @@ from datetime import datetime
 import os
 from pathlib import Path
 from scipy.spatial.transform import Rotation, Slerp
+try:
+    from tf2_ros import Buffer, TransformListener
+    _TF2_AVAILABLE = True
+except ImportError:
+    _TF2_AVAILABLE = False
 
 _ALLOWED_DATA = Path.home().resolve() / 'atlas_ws' / 'data'
 
@@ -89,12 +94,59 @@ class EnhancedTrajectoryRecorder(Node):
             self.odometry_callback,
             10)
         
+        # TF listener for map->odom correction from rko_slam loop closure
+        self._tf_map_odom = np.eye(4)  # identity until rko_slam publishes
+        if _TF2_AVAILABLE:
+            self._tf_buffer = Buffer()
+            self._tf_listener = TransformListener(self._tf_buffer, self)
+            self.create_timer(0.5, self._update_map_odom_tf)
+        
         # Timer to check for save requests
         self.timer = self.create_timer(0.1, self.check_save_requests)
         
         self.get_logger().info(f'Enhanced trajectory recording ready. Output: {output_dir}')
         self.get_logger().info('Recording trajectory data immediately...')
     
+    def _update_map_odom_tf(self):
+        """Poll TF for the map->odom transform published by rko_slam.
+        Stored as a 4x4 matrix and applied on top of odom poses when saving.
+        Falls back to identity (no correction) if rko_slam is not running."""
+        if not _TF2_AVAILABLE:
+            return
+        try:
+            tf = self._tf_buffer.lookup_transform('map', 'odom',
+                rclpy.time.Time(), timeout=rclpy.duration.Duration(seconds=0.1))
+            t = tf.transform.translation
+            r = tf.transform.rotation
+            T = np.eye(4)
+            T[:3, :3] = Rotation.from_quat([r.x, r.y, r.z, r.w]).as_matrix()
+            T[:3, 3] = [t.x, t.y, t.z]
+            if not np.allclose(T, self._tf_map_odom):
+                self._tf_map_odom = T
+                self.get_logger().info(
+                    f'Loop closure correction updated: t=[{t.x:.3f},{t.y:.3f},{t.z:.3f}]')
+        except Exception:
+            pass  # rko_slam not running or map frame not yet published
+
+    def _apply_map_correction(self, lidar_pose: dict) -> dict:
+        """Apply map->odom TF to an odom-frame lidar_pose, returning map-frame pose.
+        If rko_slam has not published a correction, returns the pose unchanged."""
+        if np.allclose(self._tf_map_odom, np.eye(4)):
+            return lidar_pose  # no correction available
+        p = lidar_pose['position']
+        o = lidar_pose['orientation']
+        T_odom = np.eye(4)
+        T_odom[:3, :3] = Rotation.from_quat([o['x'], o['y'], o['z'], o['w']]).as_matrix()
+        T_odom[:3, 3] = [p['x'], p['y'], p['z']]
+        T_map = self._tf_map_odom @ T_odom
+        t = T_map[:3, 3]
+        q = Rotation.from_matrix(T_map[:3, :3]).as_quat()
+        return {
+            'position': {'x': float(t[0]), 'y': float(t[1]), 'z': float(t[2])},
+            'orientation': {'x': float(q[0]), 'y': float(q[1]),
+                            'z': float(q[2]), 'w': float(q[3])},
+        }
+
     def calculate_camera_pose(self, lidar_pose):
         """Calculate camera pose from LiDAR pose using calibrated T_lidar_camera."""
         pos = lidar_pose['position']
@@ -320,6 +372,12 @@ class EnhancedTrajectoryRecorder(Node):
         result['orientation'] = interp_lidar_pose['orientation']
         result['lidar_pose'] = interp_lidar_pose
         result['camera_pose'] = self.calculate_camera_pose(interp_lidar_pose)
+        # Apply map->odom loop closure correction if rko_slam is running
+        corrected = self._apply_map_correction(interp_lidar_pose)
+        result['lidar_pose'] = corrected
+        result['position'] = corrected['position']
+        result['orientation'] = corrected['orientation']
+        result['camera_pose'] = self.calculate_camera_pose(corrected)
         self.get_logger().info(f'Interpolated pose at t={capture_time:.3f} (alpha={alpha:.3f})')
         return result
     
@@ -343,7 +401,8 @@ class EnhancedTrajectoryRecorder(Node):
             },
             'coordinate_system': {
                 'standard': 'ROS_REP_103',
-                'frame': 'odom',
+                'frame': 'map' if not np.allclose(self._tf_map_odom, np.eye(4)) else 'odom',
+                'loop_closure_applied': not np.allclose(self._tf_map_odom, np.eye(4)),
                 'convention': 'X_forward_Y_left_Z_up',
                 'units': {'position': 'meters', 'orientation': 'quaternion_xyzw'}
             },

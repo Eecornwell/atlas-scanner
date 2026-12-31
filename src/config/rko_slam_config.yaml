@@ -1,0 +1,36 @@
+# rko_slam configuration for ATLAS handheld scanner
+# Used alongside rko_lio — rko_slam subscribes to rko_lio's deskewed scan
+# and publishes map->odom TF for loop closure correction.
+#
+# rko_lio publishes:  odom <- base_link  (locally consistent odometry)
+# rko_slam publishes: map  <- odom       (globally consistent after loop closure)
+# Trajectory recorder reads /rko_lio/odometry which is in odom frame.
+# After loop closure, map->odom corrects the full trajectory.
+
+# --- sub map ---
+voxel_size: 0.2              # match rko_lio voxel_size for consistent density
+splitting_distance: 8.0      # split sub-map every 8m — suits handheld indoor/outdoor
+                             # loops of 30-100m. With no_of_sub_maps_to_skip=3 loop
+                             # closure can trigger after ~32m of travel.
+max_points_per_voxel: 20
+min_range: 0.3
+max_range: 20.0
+
+# --- closure detection ---
+density_map_resolution: 0.5
+density_threshold: 0.05
+hamming_distance_threshold: 50
+inliers_threshold: 5
+overlap_threshold: 0.35      # slightly relaxed for handheld motion
+no_of_sub_maps_to_skip: 3
+
+# --- pose graph ---
+rotation_info_scale: 25.0
+closure_info_scale: 1.0
+closure_kernel_delta: 1.0
+gravity_info_scale: 100.0
+max_iterations: 10
+
+# --- output ---
+dump_results: false
+dump_sub_maps: false

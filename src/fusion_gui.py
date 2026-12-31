@@ -533,6 +533,7 @@ class FusionCaptureGUI:
         win_w = min(1400, sw - 40)
         win_h = min(900, sh - 60)
         self.root.geometry(f'{win_w}x{win_h}+20+20')
+        self.root.after(0, lambda: self.root.state('zoomed'))
         # Allow the window to shrink as far as the screen allows
         self.root.minsize(min(600, sw), min(400, sh))
         self._small_screen = sw < 1100 or sh < 700
@@ -965,7 +966,7 @@ class FusionCaptureGUI:
 
         ttk.Button(seed_frame, text="Write Physical Seed", command=self._cal_write_physical_seed
                    ).grid(row=2, column=0, columnspan=2, sticky=(tk.W, tk.E), padx=2, pady=(3, 3))
-        ttk.Button(seed_frame, text="Interactive Viewer", command=self._cal_interactive_seed
+        ttk.Button(seed_frame, text="Interactive Viewer (Insta360)", command=self._cal_interactive_seed
                    ).grid(row=2, column=2, columnspan=2, sticky=(tk.W, tk.E), padx=2, pady=(3, 3))
         ttk.Button(seed_frame, text="🟢 3D Colorize (OAK-1)", command=self._cal_oak1_colorize
                    ).grid(row=3, column=0, columnspan=4, sticky=(tk.W, tk.E), padx=2, pady=(3, 3))
